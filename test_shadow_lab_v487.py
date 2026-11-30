@@ -210,5 +210,66 @@ class ShadowLabV487Tests(unittest.TestCase):
         self.assertEqual(m["rejected"]["count"], 1)
 
 
+    def _nop_tick(self, prices, stamp, session, sweep_low=None, signals=None,
+                  forecast=None, bias="", m1=None):
+        history = [dict(time=stamp-(11-i)*60, close=p, high=p+.2, low=p-.2)
+                   for i,p in enumerate(prices)]
+        if sweep_low is not None:
+            history[-2]["low"] = sweep_low
+        self.lab.observe(data={"symbol":"XAUUSD","close":prices[-1]},
+                         signals=signals or [], day=self.day, stamp=stamp,
+                         session=session, forecast=forecast, bias=bias,
+                         m1=m1, history=history)
+
+    def test_n_sweep_reclaim_and_confirmation_isolated(self):
+        prices = [100,100.2,100.4,100.5,100.3,100.2,100.1,100.3,100.4,100.2,100.1,100.8]
+        self._nop_tick(prices,1000,"EUROPE",sweep_low=99.3)
+        self.tick({"close":104},1060)
+        report = self.lab.report(self.day)
+        n = report["experiments_nop"]["N_LIQUIDITY_SWEEP"]
+        self.assertEqual(n["scenarios"]["TP3"]["outcomes"], {"TP":1})
+        self.assertEqual(n["trades"][0]["direction"],"BUY")
+        self.assertEqual(report["scenarios"]["TP3"]["count"],0)
+        self.assertEqual(report["experiments_ghij"]["J_PARTIAL_BE"]["count"],0)
+        restored = ShadowLabV487(self.lab.path,flush_every=1)
+        self.assertEqual(restored.report(self.day)["experiments_nop"]["N_LIQUIDITY_SWEEP"]["scenarios"]["TP3"]["count"],1)
+
+    def test_n_continuation_does_not_count_as_sweep(self):
+        prices = [100,100.2,100.4,100.5,100.3,100.2,100.1,100.3,100.4,100.2,99.3,98.8]
+        self._nop_tick(prices,1000,"EUROPE")
+        n = self.lab.report(self.day)["experiments_nop"]["N_LIQUIDITY_SWEEP"]
+        self.assertEqual(n["scenarios"]["TP3"]["count"],0)
+        self.assertEqual(n["reasons"]["BREAK_CONTINUATION_OBSERVED"],1)
+
+    def test_o_pre_ny_local_only_and_cooldown(self):
+        prices = [106,105.8,105.5,105.4,105.3,105,104.9,104.7,104.5,104,103.7,103]
+        self._nop_tick(prices,1000,"PRE_NY")
+        self.tick({"close":99.5},1060)
+        self._nop_tick(prices,1120,"PRE_NY")
+        o = self.lab.report(self.day)["experiments_nop"]["O_PRE_NY_HUNTER"]
+        self.assertEqual(o["scenarios"]["TP3"]["outcomes"],{"TP":1})
+        self.assertEqual(o["reasons"]["COOLDOWN"],1)
+        self.assertEqual(o["trades"][0]["research_nop"]["setup"]["confirmation"],"LOCAL_PRICE_ONLY_PRE_NY")
+
+    def test_p_entry_context_flags_and_legacy_unknown(self):
+        from datetime import datetime
+        from zoneinfo import ZoneInfo
+        stamp = datetime(2026,11,11,17,25,tzinfo=ZoneInfo("Europe/Rome")).timestamp()
+        prices = [100]*12
+        self._nop_tick(prices,stamp,"NEWYORK",signals=[sig(t=stamp)],
+                       forecast={"live_status":"WEAKENING","extension":99},
+                       bias="BUY",m1={"preferred":"SELL"})
+        self.tick({"close":103.5},stamp+60)
+        p = self.lab.report(self.day)["experiments_nop"]["P_DISCIPLINE_GUARD"]
+        self.assertEqual(p["groups"]["BLOCK"]["count"],1)
+        self.assertEqual(p["groups"]["BLOCK"]["nominal_net_points_ex_costs"],3)
+        self.assertEqual(set(p["flags"]),{"FORECAST_WEAKENING","THESIS_OPPOSITE",
+                                          "EXTENSION_REACHED","LAST_10_MINUTES"})
+        self.tick({"close":100},stamp+120,[sig(t=stamp+120)])
+        p = self.lab.report(self.day)["experiments_nop"]["P_DISCIPLINE_GUARD"]
+        self.assertEqual(p["groups"]["UNKNOWN"]["count"],1)
+        self.assertEqual(p["baseline"]["count"],2)
+
+
 if __name__ == "__main__":
     unittest.main()
