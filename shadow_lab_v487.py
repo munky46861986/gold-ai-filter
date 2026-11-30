@@ -10,6 +10,8 @@ import math
 import os
 import time
 from collections import Counter
+from datetime import datetime
+from zoneinfo import ZoneInfo
 
 SCENARIOS = ("TP3", "TP6_BE3", "TP9_BE3")
 FINAL = {"TP", "SL", "BE", "AMBIGUOUS", "EXPIRED"}
@@ -20,6 +22,11 @@ K_MODE = "K_EARLY_REVERSAL_V2_LAB_ONLY"
 L_MODE = "L_RANGE_BREAKOUT_LAB_ONLY"
 KLM_MODES = (K_MODE, L_MODE)
 KLM_VERSION = "KLM_1"
+N_MODE = "N_LIQUIDITY_SWEEP_LAB_ONLY"
+O_MODE = "O_PRE_NY_HUNTER_LAB_ONLY"
+NOP_MODES = (N_MODE, O_MODE)
+EXTRA_MODES = (*KLM_MODES, *NOP_MODES)
+NOP_VERSION = "NOP_1"
 
 
 def _float(value, default=None):
@@ -208,7 +215,7 @@ class ShadowLabV487:
                 max(ranges, default=0) >= 8 or max(jumps, default=0) >= 6))
         }
 
-    def _discover(self, signals, day, stamp, history, forecast):
+    def _discover(self, signals, day, stamp, history, forecast, discipline=None):
         trades = self.state["trades"]
         changed = False
         for sig in signals[-150:]:
@@ -251,7 +258,11 @@ class ShadowLabV487:
                 "volatility_at_observation": self._volatility(history),
                 "tracks": tracks
             }
-            if sig.get("mode") in KLM_MODES:
+            if sig.get("mode") in NOP_MODES:
+                trades[key]["research_nop"] = {
+                    "version": NOP_VERSION, "setup": sig.get("research_setup", {})
+                }
+            elif sig.get("mode") in KLM_MODES:
                 trades[key]["research_klm"] = {
                     "version": KLM_VERSION,
                     "setup": sig.get("research_setup", {}),
@@ -264,6 +275,9 @@ class ShadowLabV487:
                     "J": {"status": "OPEN", "stage": 0, "observations": 0,
                           "realized_points": 0.0, "exit_points": None}
                 }
+            if sig.get("mode") not in (G_MODE, *EXTRA_MODES) and discipline is not None:
+                trades[key]["discipline_p"] = self._p_entry(
+                    trades[key], discipline, stamp, history, forecast)
             changed = True
         if changed:
             if len(trades) > self.max_trades:
@@ -521,6 +535,181 @@ class ShadowLabV487:
         return answer
 
     @staticmethod
+    def _nop_history(history, stamp, close):
+        rows = history[-12:]
+        if len(rows) != 12 or close is None or close <= 0 or any(not isinstance(r, dict) for r in rows):
+            return None
+        values = [[_float(r.get(k)) for k in ("time", "close", "high", "low")] for r in rows]
+        if any(any(v is None for v in r) for r in values):
+            return None
+        times, closes, highs, lows = zip(*values)
+        if (any(not 0 < lo <= p <= hi for p,hi,lo in zip(closes,highs,lows))
+                or any(not 0 < b-a <= 180 for a,b in zip(times,times[1:]))
+                or not 0 <= stamp-times[-1] <= 90 or abs(closes[-1]-close) > .001):
+            return None
+        return closes, highs, lows
+
+    def _nop_observe(self, *, data, day, stamp, session, forecast, bias, m1, history):
+        """N/O are price-pattern hypotheses, not proof of actual liquidity or broker fills."""
+        row = self._day(day)
+        close = _float(data.get("close"))
+        symbol = str(data.get("symbol") or "XAUUSD").upper()
+        reasons = row.setdefault("NO_reasons", {})
+
+        def evaluate(mode):
+            counts = reasons.setdefault(mode, {})
+            def record(reason):
+                counts[reason] = int(counts.get(reason, 0)) + 1
+            if (mode == N_MODE and session not in ("EUROPE", "NEWYORK")
+                    or mode == O_MODE and session != "PRE_NY"):
+                return record("OUTSIDE_SESSION")
+            series = self._nop_history(history, stamp, close)
+            if series is None:
+                return record("HISTORY_INVALID_OR_STALE")
+            closes, highs, lows = series
+            setup = {"session": session, "forecast_bias": bias or None}
+            if mode == N_MODE:
+                # The penultimate snapshot sweeps a pre-existing 10-bar level;
+                # the last snapshot must confirm a rejection in closed price.
+                low, high = min(lows[:-2]), max(highs[:-2])
+                up = lows[-2] <= low-.3 and closes[-2] >= low+.2
+                down = highs[-2] >= high+.3 and closes[-2] <= high-.2
+                if up and down:
+                    return record("BOTH_SIDES_SWEEP_AMBIGUOUS")
+                if not (up or down):
+                    if closes[-2] < low-.3 and close < low or closes[-2] > high+.3 and close > high:
+                        return record("BREAK_CONTINUATION_OBSERVED")
+                    return record("NO_SWEEP_RECLAIM")
+                direction = "BUY" if up else "SELL"
+                level = low if up else high
+                sign = _sign(direction)
+                if sign*(close-closes[-2]) < .5 or sign*(close-level) < .5:
+                    return record("RECLAIM_NOT_CONFIRMED")
+                sl = round(lows[-2]-.5 if up else highs[-2]+.5, 3)
+                # Independent local price confirmation; track external M1 agreement
+                # rather than requiring forecast-dependent Thesis/M1.
+                setup.update({"level": level, "sweep_extreme": lows[-2] if up else highs[-2],
+                              "m1_aligned": bool(m1.get("confirmed") and m1.get("direction") == direction),
+                              "confirmation": "NEXT_SNAPSHOT_CLOSE"})
+            else:
+                # PRE_NY M1 timing in app is disabled by design. Use local
+                # snapshots only; do not alter its live session restrictions.
+                drift = close-closes[-7]
+                direction = "BUY" if drift >= 2 else "SELL" if drift <= -2 else ""
+                if not direction:
+                    return record("DRIFT_LT_2")
+                sign = _sign(direction)
+                level = max(highs[-7:-1]) if sign == 1 else min(lows[-7:-1])
+                if sign*(close-level) < .3 or sign*(close-closes[-2]) < .5:
+                    return record("LOCAL_BREAK_NOT_CONFIRMED")
+                sl = round(min(lows[-4:])-.5 if sign == 1 else max(highs[-4:])+.5, 3)
+                setup.update({"level": level, "drift": round(drift, 3),
+                              "confirmation": "LOCAL_PRICE_ONLY_PRE_NY"})
+            risk = round(sign*(close-sl), 3)
+            if not 2 <= risk <= 8:
+                return record("STRUCTURAL_STOP_OUTSIDE_2_TO_8")
+            anti = self._anti_chase(history, direction)
+            if anti["status"] != "PASS" or sign*(close-level) > 4:
+                return record("ANTI_CHASE_OR_SPIKE")
+            existing = [t for t in self.state["trades"].values()
+                        if t.get("day") == day and t.get("symbol") == symbol and t.get("mode") == mode]
+            if len(existing) >= 6:
+                return record("DAILY_RESEARCH_CAP")
+            if any(t["tracks"]["TP3"]["status"] == "OPEN" for t in existing):
+                return record("VIRTUAL_POSITION_OPEN")
+            if existing and stamp-max(t["time"] for t in existing) < 1200:
+                return record("COOLDOWN")
+            sig = {"day": day, "symbol": symbol, "mode": mode, "direction": direction,
+                   "time": stamp, "entry": close, "sl": sl, "tp1": close+sign*3,
+                   "score": _float(m1.get("score")), "execution": "SHADOW_ONLY",
+                   "research_setup": setup}
+            self._discover([sig], day, stamp, history, forecast)
+            return record("GENERATED" if self._source_key(sig) in self.state["trades"] else "NOT_IMPORTED")
+        for mode in NOP_MODES:
+            evaluate(mode)
+
+    def _p_context(self, day, data, stamp, session, forecast, bias, m1):
+        # Record extension reached for the active revision, never the old map.
+        close = _float(data.get("close"))
+        ext_reached = None
+        if isinstance(forecast, dict) and bias in ("BUY", "SELL"):
+            revision = int(_float(forecast.get("revision_count"), 0) or 0)
+            ext = _float(forecast.get("live_extension" if revision > 0 else "extension"))
+            if ext is not None and ext > 0 and close is not None and close > 0:
+                symbol = str(data.get("symbol") or "XAUUSD").upper()
+                key = "|".join((symbol, session, str(revision), bias, str(ext)))
+                reached = self._day(day).setdefault("P_extensions", {})
+                edge = _float(data.get("high" if bias == "BUY" else "low"), close)
+                if edge is None or edge <= 0:
+                    edge = close
+                hit = _sign(bias)*(max(close,edge) if bias == "BUY" else min(close,edge)) >= _sign(bias)*ext
+                reached[key] = bool(reached.get(key) or hit or (revision == 0 and forecast.get("extension_notified") is True))
+                ext_reached = reached[key]
+        return {"session": session, "bias": bias, "price": close, "extension_reached": ext_reached,
+                "thesis": str(m1.get("preferred") or "").upper(),
+                "status": str((forecast or {}).get("live_status") or "").upper()}
+
+    @staticmethod
+    def _p_entry(trade, context, stamp, history, forecast):
+        flags = []
+        if (not context.get("session") or not context.get("price")
+                or stamp-trade["time"] > 5 or abs(trade["entry"]-context["price"]) > .01):
+            return {"status": "UNKNOWN", "flags": ["ENTRY_CONTEXT_UNAVAILABLE"]}
+        direction = trade["direction"]
+        if context["status"] == "WEAKENING":
+            flags.append("FORECAST_WEAKENING")
+        if context["thesis"] in ("BUY", "SELL") and context["thesis"] != direction:
+            flags.append("THESIS_OPPOSITE")
+        if context["bias"] == direction and context["extension_reached"] is True:
+            flags.append("EXTENSION_REACHED")
+        try:
+            local = datetime.fromtimestamp(stamp, ZoneInfo(os.getenv("USER_TIMEZONE", "Europe/Rome")))
+            prefix = {"EUROPE": "EUROPE", "NEWYORK": "NY"}.get(context["session"])
+            if prefix:
+                end = int(os.getenv(prefix+"_SESSION_END_HOUR", "12" if prefix == "EUROPE" else "17"))*60 + int(os.getenv(prefix+"_SESSION_END_MINUTE", "30"))
+                if 0 <= end-(local.hour*60+local.minute) <= 10:
+                    flags.append("LAST_10_MINUTES")
+        except (ValueError, KeyError, OverflowError, OSError):
+            return {"status": "UNKNOWN", "flags": ["SESSION_CLOCK_UNAVAILABLE"]}
+        if not 3.5 < trade["risk_points"] <= 6:
+            flags.append("RISK_OUTSIDE_MIDDLE_BAND")
+        anti = trade.get("research_ghij", {}).get("anti_chase", {}).get("status")
+        if anti == "BLOCK":
+            flags.append("ANTI_CHASE")
+        missing = (context["status"] not in ("VALID", "REVISED", "WEAKENING")
+                   or context["thesis"] not in ("BUY", "SELL")
+                   or anti != "PASS" and anti != "BLOCK"
+                   or context["bias"] == direction and context["extension_reached"] is None)
+        return {"status": "BLOCK" if flags else "UNKNOWN" if missing else "PASS",
+                "flags": flags, "context": context}
+
+    def _nop_report(self, day, all_trades, include_trades):
+        out = {"version": NOP_VERSION, "execution": "SHADOW_ONLY",
+               "warning": "N/O virtual local-price patterns; P filters existing entries, not additional trades. "
+                          "No claim of actual liquidity, broker fills, costs or first-touch ordering."}
+        for mode, name in ((N_MODE, "N_LIQUIDITY_SWEEP"), (O_MODE, "O_PRE_NY_HUNTER")):
+            rows = [r for r in all_trades if r.get("mode") == mode]
+            out[name] = {"scenarios": {s:self._experiment_stats(rows,s) for s in SCENARIOS},
+                         "reasons": self._day(day).get("NO_reasons", {}).get(mode, {})}
+            if include_trades:
+                out[name]["trades"] = sorted(rows,key=lambda r:r["time"])[-100:]
+        base = [r for r in all_trades if r.get("mode") not in (G_MODE, *EXTRA_MODES)]
+        def status(r):
+            return r.get("discipline_p", {}).get("status", "UNKNOWN")
+        out["P_DISCIPLINE_GUARD"] = {
+            "baseline": self._experiment_stats(base),
+            "groups": {s:self._experiment_stats([r for r in base if status(r)==s])
+                       for s in ("PASS","BLOCK","UNKNOWN")},
+            "flags": dict(Counter(f for r in base for f in r.get("discipline_p", {}).get("flags", []))),
+            "note": "Unknown context is not treated as PASS. Multiple flags can refer to one entry."
+        }
+        if include_trades:
+            out["P_DISCIPLINE_GUARD"]["decisions"] = [
+                {"key":r["key"], **r.get("discipline_p", {"status":"UNKNOWN","flags":["LEGACY"]})}
+                for r in base]
+        return out
+
+    @staticmethod
     def _advance_j(trade, close):
         # Fixed total exposure: 50% TP3, 25% TP9, 25% TP21.
         # CLOSE_ONLY sensitivity experiment, not intrabar/broker ordering.
@@ -561,7 +750,7 @@ class ShadowLabV487:
 
     def _experiment_report(self, day, all_trades, include_trades):
         g = [r for r in all_trades if r.get("mode") == G_MODE]
-        base = [r for r in all_trades if r.get("mode") not in (G_MODE, *KLM_MODES)]
+        base = [r for r in all_trades if r.get("mode") not in (G_MODE, *EXTRA_MODES)]
         fresh = [r for r in base if "research_ghij" in r]
         j_rows = [r["research_ghij"]["J"] for r in all_trades if "research_ghij" in r]
         known = [r["exit_points"] for r in j_rows if r["exit_points"] is not None]
@@ -661,19 +850,22 @@ class ShadowLabV487:
         session, bias = str(session or "").upper(), str(bias or "").upper()
         # Process existing virtual entries BEFORE discovering new ones on this bar.
         self._advance(data, stamp)
-        self._discover(signals, day, stamp, history, forecast)
+        discipline = self._p_context(day,data,stamp,session,forecast,bias,m1) if diagnostics else None
+        self._discover(signals, day, stamp, history, forecast, discipline=discipline)
         if diagnostics:
             self._pullback(data=data, day=day, stamp=stamp, session=session,
                            forecast=forecast, bias=bias, m1=m1, history=history)
             self._kl_observe(data=data, day=day, stamp=stamp, session=session,
                              forecast=forecast, bias=bias, m1=m1, history=history)
+            self._nop_observe(data=data,day=day,stamp=stamp,session=session,
+                              forecast=forecast,bias=bias,m1=m1,history=history)
             self._diagnose(day=day, session=session, forecast=forecast,
                            bias=bias, m1=m1, history=history,
                            close=_float(data.get("close")), stamp=stamp)
 
     def report(self, day, include_trades=True):
         all_trades = [r for r in self.state["trades"].values() if r.get("day") == day]
-        trades = [r for r in all_trades if r.get("mode") not in (G_MODE, *KLM_MODES)]
+        trades = [r for r in all_trades if r.get("mode") not in (G_MODE, *EXTRA_MODES)]
         scenarios = {}
         for name in SCENARIOS:
             counts = Counter(r["tracks"][name]["status"] for r in trades)
@@ -717,6 +909,7 @@ class ShadowLabV487:
             "diagnostics": self._day(day), "scenarios": scenarios,
             "experiments_ghij": self._experiment_report(day, all_trades, include_trades),
             "experiments_klm": self._klm_report(day, all_trades, include_trades),
+            "experiments_nop": self._nop_report(day, all_trades, include_trades),
             "risk_slices": slices,
             "warning": (
                 "High/low has no first-touch ordering; simultaneous stop/target "
