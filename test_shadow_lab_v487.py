@@ -271,5 +271,64 @@ class ShadowLabV487Tests(unittest.TestCase):
         self.assertEqual(p["baseline"]["count"],2)
 
 
+    def test_qrs_structure_confirmed_pivots_and_missing_bucket(self):
+        prices=[100,103,101,105,102,107,104,108,106]
+        rows=[[i,p] for i,p in enumerate(prices)]
+        frame=self.lab._qrs_structure(rows,9*60,1)
+        self.assertEqual(frame["direction"],"BUY")
+        self.assertEqual(frame["high_label"],"HH")
+        self.assertEqual(frame["low_label"],"HL")
+        self.assertEqual(self.lab._qrs_structure(rows[:-2]+rows[-1:],9*60,1)["direction"],"UNKNOWN")
+        self.assertEqual(self.lab._qrs_structure(rows,9*60,5)["direction"],"UNKNOWN")
+        self.assertEqual(self.lab._qrs_structure(rows+[[9,999]],9*60,1),frame)
+
+    def test_q_fresh_break_and_r_unknown_isolated(self):
+        prices=[100,103,101,105,102,107,104,108,106]
+        self.lab.state["QRS_minutes"]={"XAUUSD":[[i,p] for i,p in enumerate(prices)]}
+        stamp=9*60
+        history=[dict(close=109,high=109.2,low=108.8) for _ in range(12)]
+        self.lab.observe(data={"symbol":"XAUUSD","close":109},signals=[],
+                         day=self.day,stamp=stamp,session="EUROPE",history=history)
+        self.tick({"close":112.1},stamp+60)
+        report=self.lab.report(self.day)
+        q=report["experiments_qrs"]["Q_MARKET_STRUCTURE"]
+        self.assertEqual(q["scenarios"]["TP3"]["outcomes"],{"TP":1})
+        self.assertEqual(q["trades"][0]["research_q"]["event"],"BOS")
+        self.assertEqual(report["scenarios"]["TP3"]["count"],0)
+        self.assertEqual(report["experiments_qrs"]["R_MULTI_TIMEFRAME"]["UNKNOWN"]["count"],1)
+        restored=ShadowLabV487(self.lab.path,flush_every=1)
+        self.assertEqual(restored.report(self.day)["experiments_qrs"]["Q_MARKET_STRUCTURE"]["scenarios"]["TP3"]["count"],1)
+
+    def test_j_bar_stop_touched_even_if_close_recovers(self):
+        self.tick({"close":100},100,[sig()])
+        self.tick({"close":101,"high":102,"low":95},160)
+        report=self.lab.report(self.day)
+        self.assertEqual(report["trades"][0]["research_ghij"]["J"]["status"],"OPEN")
+        self.assertEqual(report["trades"][0]["J_BAR"]["status"],"SL")
+        comparison=report["experiments_qrs"]["J_BAR_COMPARISON"]
+        self.assertEqual(comparison["matched_TP3"]["nominal_net_points_ex_costs"],-4)
+        self.assertEqual(comparison["matched_J_BAR"]["nominal_net_points_ex_costs"],-4)
+
+    def test_j_bar_partial_and_ambiguous_order(self):
+        self.tick({"close":100},100,[sig()])
+        self.tick({"close":104,"high":104,"low":100.5},160)
+        self.tick({"close":100.5,"high":102,"low":99},220)
+        self.assertEqual(self.lab.report(self.day)["trades"][0]["J_BAR"]["exit_points"],1.5)
+        self.tick({"close":100},300,[sig(t=300)])
+        self.tick({"close":102,"high":104,"low":95},360)
+        report=self.lab.report(self.day)
+        self.assertEqual(report["trades"][1]["J_BAR"]["status"],"AMBIGUOUS")
+        self.assertIsNone(report["trades"][1]["J_BAR"]["exit_points"])
+
+    def test_s_missing_mtf_is_not_pass(self):
+        prices=[100,100.2,100.4,100.5,100.3,100.2,100.1,100.3,100.4,100.2,100.1,100.8]
+        self._nop_tick(prices,1000,"EUROPE",sweep_low=99.3,
+                       forecast={"live_status":"VALID","extension":110},bias="BUY",
+                       m1={"confirmed":True,"direction":"BUY","preferred":"BUY"})
+        s=self.lab.report(self.day)["experiments_qrs"]["S_ACADEMY_FUSION"]
+        self.assertEqual(s["baseline"]["count"],1)
+        self.assertEqual(s["groups"]["PASS"]["count"],0)
+
+
 if __name__ == "__main__":
     unittest.main()
