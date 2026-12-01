@@ -25,7 +25,9 @@ KLM_VERSION = "KLM_1"
 N_MODE = "N_LIQUIDITY_SWEEP_LAB_ONLY"
 O_MODE = "O_PRE_NY_HUNTER_LAB_ONLY"
 NOP_MODES = (N_MODE, O_MODE)
-EXTRA_MODES = (*KLM_MODES, *NOP_MODES)
+Q_MODE = "Q_MARKET_STRUCTURE_LAB_ONLY"
+EXTRA_MODES = (*KLM_MODES, *NOP_MODES, Q_MODE)
+QRS_VERSION = "QRS_1"
 NOP_VERSION = "NOP_1"
 
 
@@ -258,7 +260,11 @@ class ShadowLabV487:
                 "volatility_at_observation": self._volatility(history),
                 "tracks": tracks
             }
-            if sig.get("mode") in NOP_MODES:
+            trades[key]["J_BAR"] = {"status":"OPEN","stage":0,"observations":0,
+                                      "realized_points":0.0,"exit_points":None}
+            if sig.get("mode") == Q_MODE:
+                trades[key]["research_q"] = sig.get("research_setup", {})
+            elif sig.get("mode") in NOP_MODES:
                 trades[key]["research_nop"] = {
                     "version": NOP_VERSION, "setup": sig.get("research_setup", {})
                 }
@@ -709,6 +715,226 @@ class ShadowLabV487:
                 for r in base]
         return out
 
+    def _qrs_samples(self, symbol, stamp, close):
+        # Receipt-minute close proxy, NOT exchange candle timestamps.
+        # Keep last received close per minute; never backfill or interpolate gaps.
+        store = self.state.setdefault("QRS_minutes", {})
+        rows = store.setdefault(symbol, [])
+        minute = int(stamp//60)
+        if close is not None and close > 0:
+            if not rows or minute > rows[-1][0]:
+                rows.append([minute,close])
+            elif minute == rows[-1][0]:
+                rows[-1][1] = close
+            rows[:] = [r for r in rows[-720:] if r[0] >= minute-720]
+        return [r for r in rows if r[0] < minute]
+
+    @staticmethod
+    def _qrs_structure(rows, stamp, width):
+        # Only full, contiguous completed buckets from receipt-minute closes.
+        # High/low here are extrema of sampled closes, not native OHLC.
+        now = int(stamp//60)
+        buckets = {}
+        for minute, price in rows:
+            bucket = minute//width
+            if (bucket+1)*width <= now:
+                buckets.setdefault(bucket,[]).append((minute,price))
+        bars = []
+        end = now//width-1
+        for k in range(end,end-32,-1):
+            values = buckets.get(k,[])
+            if [r[0] for r in values] != list(range(k*width,(k+1)*width)):
+                break
+            p = [r[1] for r in values]
+            bars.append((max(p),min(p),p[-1]))
+        bars.reverse()
+        out = {"direction":"UNKNOWN","complete_buckets":len(bars),"minutes":width}
+        if len(bars) < 7:
+            return out
+        highs, lows = [], []
+        for i in range(1,len(bars)-1):
+            if bars[i][0] > max(bars[i-1][0],bars[i+1][0]):
+                highs.append(bars[i][0])
+            if bars[i][1] < min(bars[i-1][1],bars[i+1][1]):
+                lows.append(bars[i][1])
+        if len(highs)<2 or len(lows)<2:
+            return out
+        h0,h1 = highs[-2:]
+        l0,l1 = lows[-2:]
+        eps = .2
+        hh,hl = h1-h0>=eps,l1-l0>=eps
+        lh,ll = h0-h1>=eps,l0-l1>=eps
+        out.update({"direction":"BUY" if hh and hl else "SELL" if lh and ll else "RANGE",
+                    "highs":[h0,h1],"lows":[l0,l1],
+                    "high_label":"HH" if hh else "LH" if lh else "EQ",
+                    "low_label":"HL" if hl else "LL" if ll else "EQ"})
+        return out
+
+    def _qrs_observe(self, *, data, day, stamp, session, forecast, bias, m1, history, discipline):
+        close = _float(data.get("close"))
+        symbol = str(data.get("symbol") or "XAUUSD").upper()
+        rows = self._qrs_samples(symbol,stamp,close)
+        frames = {name:self._qrs_structure(rows,stamp,width)
+                  for name,width in (("M1",1),("M5",5),("M15",15),("H1",60))}
+        row = self._day(day)
+        row["QRS_latest"] = {"time":stamp,"frames":frames}
+        reasons = row.setdefault("Q_reasons",{})
+        def record(reason):
+            reasons[reason] = reasons.get(reason,0)+1
+        local = frames["M1"]
+        # Q: crossing a confirmed structural swing, never using a future pivot.
+        if session not in ("EUROPE","NEWYORK","PRE_NY"):
+            record("OUTSIDE_SESSION")
+        elif close is None or close<=0 or local["direction"]=="UNKNOWN" or not rows:
+            record("STRUCTURE_UNAVAILABLE")
+        else:
+            prev = rows[-1][1]
+            high,low = local["highs"][-1],local["lows"][-1]
+            direction = "BUY" if prev<=high+.2<close else "SELL" if prev>=low-.2>close else ""
+            if not direction:
+                record("NO_FRESH_STRUCTURE_BREAK")
+            elif self._anti_chase(history,direction)["status"]!="PASS":
+                record("ANTI_CHASE_OR_UNKNOWN")
+            else:
+                sign = _sign(direction)
+                level = high if sign==1 else low
+                sl = round(low-.5 if sign==1 else high+.5,3)
+                risk = round(sign*(close-sl),3)
+                existing = [t for t in self.state["trades"].values()
+                            if t.get("day")==day and t.get("symbol")==symbol and t.get("mode")==Q_MODE]
+                if not 2<=risk<=8 or sign*(close-level)>3:
+                    record("STRUCTURAL_RISK_OR_CHASE")
+                elif len(existing)>=6:
+                    record("DAILY_RESEARCH_CAP")
+                elif any(t["tracks"]["TP3"]["status"]=="OPEN" for t in existing):
+                    record("VIRTUAL_POSITION_OPEN")
+                elif existing and stamp-max(t["time"] for t in existing)<1200:
+                    record("COOLDOWN")
+                else:
+                    setup = {"session":session,"structure":local,"level":level,
+                             "event":"BOS" if local["direction"]==direction else
+                                     "CHOCH_CANDIDATE" if local["direction"] in ("BUY","SELL") else "RANGE_BREAK"}
+                    sig = {"day":day,"symbol":symbol,"mode":Q_MODE,"direction":direction,
+                           "time":stamp,"entry":close,"sl":sl,"tp1":close+sign*3,
+                           "score":_float(m1.get("score")),"execution":"SHADOW_ONLY","research_setup":setup}
+                    self._discover([sig],day,stamp,history,forecast)
+                    record("GENERATED" if self._source_key(sig) in self.state["trades"] else "NOT_IMPORTED")
+        # R: entry-time classifications for fresh existing opportunities.
+        # S: prospective selection of G/N setups, not an extra virtual order.
+        for t in self.state["trades"].values():
+            if (t.get("day")!=day or t.get("symbol")!=symbol or "research_rs" in t
+                    or "J_BAR" not in t or not 0<=stamp-t["time"]<=5
+                    or close is None or abs(t["entry"]-close)>.01):
+                continue
+            d=t["direction"]
+            higher=[frames[n]["direction"] for n in ("M5","M15","H1")]
+            if "UNKNOWN" in higher or local["direction"]=="UNKNOWN":
+                r="UNKNOWN"
+            elif all(x==d for x in higher) and local["direction"]==d:
+                r="ALIGNED"
+            elif higher[1]==higher[2] and higher[1] in ("BUY","SELL") and higher[1]!=d and higher[0]==local["direction"]==d:
+                r="LOCAL_COUNTERTREND"
+            else:
+                r="MIXED"
+            result={"version":QRS_VERSION,"R":r,"frames":frames}
+            if t["mode"] in (G_MODE,N_MODE):
+                p_context = self._p_entry(t,discipline,stamp,history,forecast)
+                # N doesn't carry GH/I metadata; independently compute the same entry filter.
+                anti=self._anti_chase(history,d)["status"]
+                flags=list(p_context["flags"])
+                if anti=="BLOCK" and "ANTI_CHASE" not in flags:
+                    flags.append("ANTI_CHASE")
+                if local["direction"] not in (d,"UNKNOWN"):
+                    flags.append("M1_STRUCTURE_CONFLICT")
+                if frames["M5"]["direction"] not in (d,"UNKNOWN"):
+                    flags.append("M5_STRUCTURE_CONFLICT")
+                if m1.get("confirmed") is not True or str(m1.get("direction") or "").upper()!=d:
+                    flags.append("M1_NOT_CONFIRMED")
+                if r=="MIXED":
+                    flags.append("MTF_MIXED")
+                missing=(r=="UNKNOWN" or anti=="UNKNOWN" or p_context["status"]=="UNKNOWN" and
+                         (discipline["status"] not in ("VALID","REVISED","WEAKENING")
+                          or discipline["thesis"] not in ("BUY","SELL")
+                          or discipline["bias"]==d and discipline["extension_reached"] is None))
+                result["S"]={"status":"BLOCK" if flags else "UNKNOWN" if missing else "PASS",
+                             "flags":flags}
+            t["research_rs"]=result
+
+    @staticmethod
+    def _advance_j_bar(trade,hi,lo,has_range,source):
+        j=trade.get("J_BAR")
+        if not j or j["status"]!="OPEN":
+            return False
+        j["observations"]+=1
+        j["source"]=source
+        if j["observations"]>180:
+            j["status"]="EXPIRED"
+            return True
+        sign=_sign(trade["direction"])
+        entry=trade["entry"]
+        fav=hi-entry if sign==1 else entry-lo
+        adv=entry-lo if sign==1 else hi-entry
+        stage=j["stage"]
+        targets=(3,9,21)
+        weights=(.5,.25,.25)
+        risk=trade["risk_points"] if stage==0 else 0
+        stop=adv>=risk
+        hit=fav>=targets[stage]
+        # Same policy as existing BE tracks: unknown first-touch ordering is explicit.
+        if has_range and ((stop and hit) or (stage==0 and hit and adv>=0)):
+            j["status"]="AMBIGUOUS"
+            return True
+        if stop:
+            j["status"]="SL" if stage==0 else "PARTIAL_BE"
+            j["exit_points"]=-risk if stage==0 else j["realized_points"]
+            return True
+        while j["stage"]<3 and fav>=targets[j["stage"]]:
+            i=j["stage"]
+            j["realized_points"]=round(j["realized_points"]+targets[i]*weights[i],3)
+            j["stage"]+=1
+        if j["stage"]==3:
+            j["status"]="TP_ALL"
+            j["exit_points"]=j["realized_points"]
+        return True
+
+    @staticmethod
+    def _jbar_stats(rows):
+        tracks=[t["J_BAR"] for t in rows if "J_BAR" in t]
+        known=[j["exit_points"] for j in tracks if j["exit_points"] is not None]
+        return {"count":len(tracks),"outcomes":dict(Counter(j["status"] for j in tracks)),
+                "resolved_count":len(known),"nominal_net_points_ex_costs":round(sum(known),3)}
+
+    def _qrs_report(self,day,all_trades,include_trades):
+        q=[t for t in all_trades if t["mode"]==Q_MODE]
+        fresh=[t for t in all_trades if "research_rs" in t]
+        s=[t for t in fresh if "S" in t["research_rs"]]
+        j=[t for t in all_trades if "J_BAR" in t and t["mode"] not in EXTRA_MODES]
+        matched=[t for t in j if t["J_BAR"]["exit_points"] is not None
+                 and t["tracks"]["TP3"]["exit_points"] is not None]
+        selected=[t for t in s if t["research_rs"]["S"]["status"]=="PASS"]
+        report={"version":QRS_VERSION,"execution":"SHADOW_ONLY",
+                "data_source":"RECEIPT_MINUTE_CLOSE_PROXY_NOT_NATIVE_OHLC",
+                "warning":"Complete contiguous buckets only; no future pivots. R/S are selections, not new orders.",
+                "latest":self._day(day).get("QRS_latest",{}),
+                "Q_MARKET_STRUCTURE":{"scenarios":{k:self._experiment_stats(q,k) for k in SCENARIOS},
+                                      "reasons":self._day(day).get("Q_reasons",{})},
+                "R_MULTI_TIMEFRAME":{k:self._experiment_stats([t for t in fresh if t["research_rs"]["R"]==k])
+                                    for k in ("ALIGNED","LOCAL_COUNTERTREND","MIXED","UNKNOWN")},
+                "S_ACADEMY_FUSION":{"baseline":self._experiment_stats(s),
+                                    "groups":{k:self._experiment_stats([t for t in s if t["research_rs"]["S"]["status"]==k])
+                                              for k in ("PASS","BLOCK","UNKNOWN")},
+                                    "selected_J_BAR":self._jbar_stats(selected)},
+                "J_BAR_COMPARISON":{"baseline_TP3":self._experiment_stats(j),
+                                    "partial_BE":self._jbar_stats(j),
+                                    "matched_TP3":self._experiment_stats(matched),
+                                    "matched_J_BAR":self._jbar_stats(matched),
+                                    "note":"New entries only; legacy J CLOSE_ONLY unchanged. Ambiguous or expired excluded from known net."}}
+        if include_trades:
+            report["Q_MARKET_STRUCTURE"]["trades"]=sorted(q,key=lambda t:t["time"])[-100:]
+            report["S_ACADEMY_FUSION"]["decisions"]=[{"key":t["key"],**t["research_rs"]["S"]} for t in s]
+            report["R_decisions"]=[{"key":t["key"],"R":t["research_rs"]["R"],"frames":t["research_rs"]["frames"]} for t in fresh][-100:]
+        return report
+
     @staticmethod
     def _advance_j(trade, close):
         # Fixed total exposure: 50% TP3, 25% TP9, 25% TP21.
@@ -801,6 +1027,8 @@ class ShadowLabV487:
                 continue
             if self._advance_j(trade, close):
                 changed = True
+            if self._advance_j_bar(trade,hi,lo,has_range,source):
+                changed = True
             sign = _sign(trade["direction"])
             entry, original_sl = trade["entry"], trade["sl"]
             favorable = (hi-entry) if sign == 1 else (entry-lo)
@@ -859,6 +1087,8 @@ class ShadowLabV487:
                              forecast=forecast, bias=bias, m1=m1, history=history)
             self._nop_observe(data=data,day=day,stamp=stamp,session=session,
                               forecast=forecast,bias=bias,m1=m1,history=history)
+            self._qrs_observe(data=data,day=day,stamp=stamp,session=session,
+                              forecast=forecast,bias=bias,m1=m1,history=history,discipline=discipline)
             self._diagnose(day=day, session=session, forecast=forecast,
                            bias=bias, m1=m1, history=history,
                            close=_float(data.get("close")), stamp=stamp)
@@ -910,6 +1140,7 @@ class ShadowLabV487:
             "experiments_ghij": self._experiment_report(day, all_trades, include_trades),
             "experiments_klm": self._klm_report(day, all_trades, include_trades),
             "experiments_nop": self._nop_report(day, all_trades, include_trades),
+            "experiments_qrs": self._qrs_report(day, all_trades, include_trades),
             "risk_slices": slices,
             "warning": (
                 "High/low has no first-touch ordering; simultaneous stop/target "
