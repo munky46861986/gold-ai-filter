@@ -27,7 +27,9 @@ O_MODE = "O_PRE_NY_HUNTER_LAB_ONLY"
 NOP_MODES = (N_MODE, O_MODE)
 Q_MODE = "Q_MARKET_STRUCTURE_LAB_ONLY"
 EXTRA_MODES = (*KLM_MODES, *NOP_MODES, Q_MODE)
-QRS_VERSION = "QRS_1"
+QRS_VERSION = "QRS_2"
+QRS_HISTORY_MINUTES = 72 * 60
+Q_SESSION_CAP = 2
 NOP_VERSION = "NOP_1"
 
 
@@ -268,6 +270,8 @@ class ShadowLabV487:
                 trades[key]["research_nop"] = {
                     "version": NOP_VERSION, "setup": sig.get("research_setup", {})
                 }
+                if sig.get("mode") == O_MODE:
+                    trades[key]["research_nop"]["pre_ny_window"] = self._o_window(t)
             elif sig.get("mode") in KLM_MODES:
                 trades[key]["research_klm"] = {
                     "version": KLM_VERSION,
@@ -689,6 +693,16 @@ class ShadowLabV487:
         return {"status": "BLOCK" if flags else "UNKNOWN" if missing else "PASS",
                 "flags": flags, "context": context}
 
+    @staticmethod
+    def _o_window(stamp):
+        try:
+            local = datetime.fromtimestamp(stamp, ZoneInfo(os.getenv("USER_TIMEZONE", "Europe/Rome")))
+            end = int(os.getenv("NY_SESSION_START_HOUR", "14"))*60 + int(os.getenv("NY_SESSION_START_MINUTE", "30"))
+            remaining = end-local.hour*60-local.minute
+            return "LAST_30_MIN" if 0 < remaining <= 30 else "EARLIER_PRE_NY" if remaining > 30 else "UNKNOWN"
+        except (ValueError, TypeError, KeyError, OverflowError, OSError):
+            return "UNKNOWN"
+
     def _nop_report(self, day, all_trades, include_trades):
         out = {"version": NOP_VERSION, "execution": "SHADOW_ONLY",
                "warning": "N/O virtual local-price patterns; P filters existing entries, not additional trades. "
@@ -697,6 +711,13 @@ class ShadowLabV487:
             rows = [r for r in all_trades if r.get("mode") == mode]
             out[name] = {"scenarios": {s:self._experiment_stats(rows,s) for s in SCENARIOS},
                          "reasons": self._day(day).get("NO_reasons", {}).get(mode, {})}
+            if mode == O_MODE:
+                def window(r):
+                    return r.get("research_nop", {}).get("pre_ny_window") or self._o_window(r["time"])
+                out[name]["time_windows"] = {
+                    k:{s:self._experiment_stats([r for r in rows if window(r)==k],s) for s in SCENARIOS}
+                    for k in ("EARLIER_PRE_NY","LAST_30_MIN","UNKNOWN")}
+                out[name]["window_note"] = "Read-only slice; older entries classified retrospectively using current NY start/timezone. No change to O entry rules."
             if include_trades:
                 out[name]["trades"] = sorted(rows,key=lambda r:r["time"])[-100:]
         base = [r for r in all_trades if r.get("mode") not in (G_MODE, *EXTRA_MODES)]
@@ -726,7 +747,7 @@ class ShadowLabV487:
                 rows.append([minute,close])
             elif minute == rows[-1][0]:
                 rows[-1][1] = close
-            rows[:] = [r for r in rows[-720:] if r[0] >= minute-720]
+            rows[:] = [r for r in rows[-QRS_HISTORY_MINUTES:] if r[0] >= minute-QRS_HISTORY_MINUTES]
         return [r for r in rows if r[0] < minute]
 
     @staticmethod
@@ -741,26 +762,41 @@ class ShadowLabV487:
                 buckets.setdefault(bucket,[]).append((minute,price))
         bars = []
         end = now//width-1
-        for k in range(end,end-32,-1):
+        # Short frames retain the original contiguous-window definition.
+        # H1 can use older complete hours across gaps, but a pivot must have
+        # two immediately adjacent complete neighbours. Never bridge a gap
+        # to manufacture a swing. Require a recent complete hour and recent pivots.
+        horizon = 72 if width == 60 else 32
+        for k in range(end,end-horizon,-1):
             values = buckets.get(k,[])
             if [r[0] for r in values] != list(range(k*width,(k+1)*width)):
-                break
+                if width != 60 or k == end:
+                    break
+                continue
             p = [r[1] for r in values]
-            bars.append((max(p),min(p),p[-1]))
+            bars.append((max(p),min(p),p[-1],k))
         bars.reverse()
         out = {"direction":"UNKNOWN","complete_buckets":len(bars),"minutes":width}
+        if width == 60:
+            out["history_hours"] = 72
+            out["missing_buckets_in_span"] = (bars[-1][3]-bars[0][3]+1-len(bars)) if bars else 0
+            out["source"] = "COMPLETE_RECEIPT_MINUTE_CLOSE_BUCKETS"
         if len(bars) < 7:
             return out
         highs, lows = [], []
         for i in range(1,len(bars)-1):
+            if bars[i-1][3]+1 != bars[i][3] or bars[i][3]+1 != bars[i+1][3]:
+                continue
             if bars[i][0] > max(bars[i-1][0],bars[i+1][0]):
-                highs.append(bars[i][0])
+                highs.append((bars[i][0],bars[i][3]))
             if bars[i][1] < min(bars[i-1][1],bars[i+1][1]):
-                lows.append(bars[i][1])
+                lows.append((bars[i][1],bars[i][3]))
         if len(highs)<2 or len(lows)<2:
             return out
-        h0,h1 = highs[-2:]
-        l0,l1 = lows[-2:]
+        if width == 60 and (end-highs[-1][1]>24 or end-lows[-1][1]>24):
+            return out
+        h0,h1 = (x[0] for x in highs[-2:])
+        l0,l1 = (x[0] for x in lows[-2:])
         eps = .2
         hh,hl = h1-h0>=eps,l1-l0>=eps
         lh,ll = h0-h1>=eps,l0-l1>=eps
@@ -769,6 +805,39 @@ class ShadowLabV487:
                     "high_label":"HH" if hh else "LH" if lh else "EQ",
                     "low_label":"HL" if hl else "LL" if ll else "EQ"})
         return out
+
+    @staticmethod
+    def _r_local(frames, direction):
+        states = [frames[n]["direction"] for n in ("M1","M5","M15")]
+        if "UNKNOWN" in states:
+            return "UNKNOWN"
+        if all(x==direction for x in states):
+            return "ALIGNED"
+        if states[0]==states[1]==direction and states[2] in ("BUY","SELL") and states[2]!=direction:
+            return "LOCAL_COUNTERTREND"
+        return "MIXED"
+
+    @staticmethod
+    def _s_local(frames,direction,m1,discipline,p_context,anti):
+        # Separate prospective variant: RANGE neutral, >=2 of 3 local
+        # structures agree, no explicit opposite direction; H1 optional.
+        # Preserve P risk, timing, extension, Thesis and anti-chase flags.
+        flags=list(p_context["flags"])
+        states=[frames[n]["direction"] for n in ("M1","M5","M15")]
+        if any(x in ("BUY","SELL") and x!=direction for x in states):
+            flags.append("LOCAL_STRUCTURE_OPPOSITE")
+        if "UNKNOWN" not in states and states.count(direction)<2:
+            flags.append("LOCAL_AGREEMENT_LT_2")
+        if m1.get("confirmed") is not True or str(m1.get("direction") or "").upper()!=direction:
+            flags.append("M1_NOT_CONFIRMED")
+        if anti=="BLOCK" and "ANTI_CHASE" not in flags:
+            flags.append("ANTI_CHASE")
+        missing=("UNKNOWN" in states or anti!="PASS" or
+                 discipline["status"] not in ("VALID","REVISED","WEAKENING") or
+                 discipline["thesis"] not in ("BUY","SELL") or
+                 discipline["bias"]==direction and discipline["extension_reached"] is None)
+        return {"status":"BLOCK" if flags else "UNKNOWN" if missing else "PASS",
+                "flags":flags,"aligned_frames":states.count(direction)}
 
     def _qrs_observe(self, *, data, day, stamp, session, forecast, bias, m1, history, discipline):
         close = _float(data.get("close"))
@@ -804,6 +873,8 @@ class ShadowLabV487:
                             if t.get("day")==day and t.get("symbol")==symbol and t.get("mode")==Q_MODE]
                 if not 2<=risk<=8 or sign*(close-level)>3:
                     record("STRUCTURAL_RISK_OR_CHASE")
+                elif sum(t.get("research_q",{}).get("session")==session for t in existing)>=Q_SESSION_CAP:
+                    record("SESSION_RESEARCH_CAP")
                 elif len(existing)>=6:
                     record("DAILY_RESEARCH_CAP")
                 elif any(t["tracks"]["TP3"]["status"]=="OPEN" for t in existing):
@@ -811,7 +882,7 @@ class ShadowLabV487:
                 elif existing and stamp-max(t["time"] for t in existing)<1200:
                     record("COOLDOWN")
                 else:
-                    setup = {"session":session,"structure":local,"level":level,
+                    setup = {"session":session,"structure":local,"level":level,"version":QRS_VERSION,
                              "event":"BOS" if local["direction"]==direction else
                                      "CHOCH_CANDIDATE" if local["direction"] in ("BUY","SELL") else "RANGE_BREAK"}
                     sig = {"day":day,"symbol":symbol,"mode":Q_MODE,"direction":direction,
@@ -836,7 +907,7 @@ class ShadowLabV487:
                 r="LOCAL_COUNTERTREND"
             else:
                 r="MIXED"
-            result={"version":QRS_VERSION,"R":r,"frames":frames}
+            result={"version":QRS_VERSION,"R":r,"R_LOCAL":self._r_local(frames,d),"frames":frames}
             if t["mode"] in (G_MODE,N_MODE):
                 p_context = self._p_entry(t,discipline,stamp,history,forecast)
                 # N doesn't carry GH/I metadata; independently compute the same entry filter.
@@ -858,6 +929,7 @@ class ShadowLabV487:
                           or discipline["bias"]==d and discipline["extension_reached"] is None))
                 result["S"]={"status":"BLOCK" if flags else "UNKNOWN" if missing else "PASS",
                              "flags":flags}
+                result["S_LOCAL"]=self._s_local(frames,d,m1,discipline,p_context,anti)
             t["research_rs"]=result
 
     @staticmethod
@@ -914,12 +986,22 @@ class ShadowLabV487:
         selected=[t for t in s if t["research_rs"]["S"]["status"]=="PASS"]
         report={"version":QRS_VERSION,"execution":"SHADOW_ONLY",
                 "data_source":"RECEIPT_MINUTE_CLOSE_PROXY_NOT_NATIVE_OHLC",
-                "warning":"Complete contiguous buckets only; no future pivots. R/S are selections, not new orders.",
+                "warning":"Complete buckets only; H1 gaps never form pivots. No future pivots. R/S are selections, not new orders.",
                 "latest":self._day(day).get("QRS_latest",{}),
                 "Q_MARKET_STRUCTURE":{"scenarios":{k:self._experiment_stats(q,k) for k in SCENARIOS},
-                                      "reasons":self._day(day).get("Q_reasons",{})},
+                                      "reasons":self._day(day).get("Q_reasons",{}),
+                                      "session_cap_current":Q_SESSION_CAP,
+                                      "by_session":{k:self._experiment_stats([t for t in q if t.get("research_q",{}).get("session")==k])
+                                                    for k in ("EUROPE","PRE_NY","NEWYORK")}},
                 "R_MULTI_TIMEFRAME":{k:self._experiment_stats([t for t in fresh if t["research_rs"]["R"]==k])
                                     for k in ("ALIGNED","LOCAL_COUNTERTREND","MIXED","UNKNOWN")},
+                "R_LOCAL_M1_M5_M15":{k:self._experiment_stats([t for t in fresh if t["research_rs"].get("R_LOCAL")==k])
+                                    for k in ("ALIGNED","LOCAL_COUNTERTREND","MIXED","UNKNOWN")},
+                "S_LOCAL_VARIANT":{"baseline":self._experiment_stats([t for t in s if "S_LOCAL" in t["research_rs"]]),
+                                    "groups":{k:self._experiment_stats([t for t in s if t["research_rs"].get("S_LOCAL",{}).get("status")==k])
+                                              for k in ("PASS","BLOCK","UNKNOWN")},
+                                    "selected_J_BAR":self._jbar_stats([t for t in s if t["research_rs"].get("S_LOCAL",{}).get("status")=="PASS"]),
+                                    "note":"Prospective only; >=2 aligned M1/M5/M15, RANGE neutral, no opposite, P/M1/anti-chase retained. H1 not required."},
                 "S_ACADEMY_FUSION":{"baseline":self._experiment_stats(s),
                                     "groups":{k:self._experiment_stats([t for t in s if t["research_rs"]["S"]["status"]==k])
                                               for k in ("PASS","BLOCK","UNKNOWN")},
@@ -932,7 +1014,8 @@ class ShadowLabV487:
         if include_trades:
             report["Q_MARKET_STRUCTURE"]["trades"]=sorted(q,key=lambda t:t["time"])[-100:]
             report["S_ACADEMY_FUSION"]["decisions"]=[{"key":t["key"],**t["research_rs"]["S"]} for t in s]
-            report["R_decisions"]=[{"key":t["key"],"R":t["research_rs"]["R"],"frames":t["research_rs"]["frames"]} for t in fresh][-100:]
+            report["S_LOCAL_VARIANT"]["decisions"]=[{"key":t["key"],**t["research_rs"]["S_LOCAL"]} for t in s if "S_LOCAL" in t["research_rs"]]
+            report["R_decisions"]=[{"key":t["key"],"R":t["research_rs"]["R"],"R_LOCAL":t["research_rs"].get("R_LOCAL"),"frames":t["research_rs"]["frames"]} for t in fresh][-100:]
         return report
 
     @staticmethod
