@@ -404,5 +404,14 @@ class ShadowLabV487Tests(unittest.TestCase):
             self.assertEqual(self.lab.report(self.day)["scenarios"]["TP3"]["count"],0)
 
 
+    def test_h1_never_uses_incomplete_current_hour(self):
+        prices=[100,103,101,105,102,107,104,108,106]
+        rows=[[hour*60+m,p] for hour,p in enumerate(prices) for m in range(60)]
+        now=len(prices)*3600
+        frame=self.lab._qrs_structure(rows,now,60)
+        self.assertEqual(frame["direction"],"BUY")
+        self.assertEqual(self.lab._qrs_structure(rows+[[len(prices)*60,999]],now+60,60),frame)
+
+
 if __name__ == "__main__":
     unittest.main()
