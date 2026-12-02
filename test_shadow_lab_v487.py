@@ -330,5 +330,88 @@ class ShadowLabV487Tests(unittest.TestCase):
         self.assertEqual(s["groups"]["PASS"]["count"],0)
 
 
+    def test_q_session_quota_preserves_afternoon_capacity(self):
+        from shadow_lab_v487 import Q_MODE
+        stamp=10020
+        minute=int(stamp//60)
+        prices=[100,103,101,105,102,107,104,108,106]
+        self.lab.state["QRS_minutes"]={"XAUUSD":[[minute-9+i,p] for i,p in enumerate(prices)]}
+        for t in (stamp-4000,stamp-2000):
+            old=sig(t=t,day=self.day)
+            old.update(mode=Q_MODE,research_setup={"session":"EUROPE"})
+            self.lab._discover([old],self.day,t,[],None)
+            self.lab.state["trades"][self.lab._source_key(old)]["tracks"]["TP3"]["status"]="TP"
+        history=[dict(close=109,high=109.2,low=108.8) for _ in range(12)]
+        def observe(session,ts):
+            self.lab.observe(data={"symbol":"XAUUSD","close":109},signals=[],
+                             day=self.day,stamp=ts,session=session,history=history)
+        observe("EUROPE",stamp)
+        q=self.lab.report(self.day)["experiments_qrs"]["Q_MARKET_STRUCTURE"]
+        self.assertEqual(q["reasons"]["SESSION_RESEARCH_CAP"],1)
+        self.assertEqual(q["by_session"]["EUROPE"]["count"],2)
+        observe("NEWYORK",stamp+1)
+        q=self.lab.report(self.day)["experiments_qrs"]["Q_MARKET_STRUCTURE"]
+        self.assertEqual(q["by_session"]["NEWYORK"]["count"],1)
+        self.assertEqual(q["scenarios"]["TP3"]["count"],3)
+
+    def test_h1_extended_history_and_gap_safety(self):
+        prices=[100,103,101,105,102,107,104,108,106]+[106]*12
+        rows=[[hour*60+m,p] for hour,p in enumerate(prices) for m in range(60)]
+        now=len(prices)*3600
+        frame=self.lab._qrs_structure(rows,now,60)
+        self.assertEqual(frame["direction"],"BUY")
+        self.assertEqual(frame["complete_buckets"],21)
+        # One incomplete older hour must not create artificial neighbours.
+        broken=[r for r in rows if r[0]!=5*60+17]
+        frame=self.lab._qrs_structure(broken,now,60)
+        self.assertEqual(frame["missing_buckets_in_span"],1)
+        self.assertEqual(frame["complete_buckets"],20)
+        # Current hour missing: fail closed instead of recycling stale direction.
+        self.assertEqual(self.lab._qrs_structure(rows[:-1],now,60)["direction"],"UNKNOWN")
+        self.lab.state["QRS_minutes"]={"XAUUSD":rows}
+        self.lab._qrs_samples("XAUUSD",now,106)
+        self.assertGreater(len(self.lab.state["QRS_minutes"]["XAUUSD"]),720)
+
+    def test_local_r_s_without_h1_and_neutral_range(self):
+        frames={n:{"direction":d} for n,d in zip(("M1","M5","M15","H1"),("BUY","RANGE","BUY","UNKNOWN"))}
+        m1={"confirmed":True,"direction":"BUY"}
+        discipline={"status":"VALID","thesis":"BUY","bias":"BUY","extension_reached":False}
+        p={"flags":[],"status":"PASS"}
+        self.assertEqual(self.lab._r_local(frames,"BUY"),"MIXED")
+        self.assertEqual(self.lab._s_local(frames,"BUY",m1,discipline,p,"PASS")["status"],"PASS")
+        frames["M15"]["direction"]="UNKNOWN"
+        self.assertEqual(self.lab._s_local(frames,"BUY",m1,discipline,p,"PASS")["status"],"UNKNOWN")
+        frames["M15"]["direction"]="SELL"
+        self.assertEqual(self.lab._s_local(frames,"BUY",m1,discipline,p,"PASS")["status"],"BLOCK")
+        frames["M15"]["direction"]="BUY"
+        self.assertEqual(self.lab._s_local(frames,"BUY",m1,discipline,{"flags":["EXTENSION_REACHED"]},"PASS")["status"],"BLOCK")
+
+    def test_o_window_breakdown_is_read_only(self):
+        from datetime import datetime
+        from zoneinfo import ZoneInfo
+        from unittest.mock import patch
+        from shadow_lab_v487 import O_MODE
+        with patch.dict("os.environ",{"USER_TIMEZONE":"Europe/Rome","NY_SESSION_START_HOUR":"14","NY_SESSION_START_MINUTE":"30"}):
+            for h,m in ((13,59),(14,0),(14,29)):
+                t=datetime(2026,11,11,h,m,tzinfo=ZoneInfo("Europe/Rome")).timestamp()
+                row=sig(t=t,day=self.day)
+                row["mode"]=O_MODE
+                self.lab._discover([row],self.day,t,[],None)
+            o=self.lab.report(self.day)["experiments_nop"]["O_PRE_NY_HUNTER"]
+            self.assertEqual(o["time_windows"]["EARLIER_PRE_NY"]["TP3"]["count"],1)
+            self.assertEqual(o["time_windows"]["LAST_30_MIN"]["TP3"]["count"],2)
+            self.assertEqual(o["scenarios"]["TP3"]["count"],3)
+            self.assertEqual(self.lab.report(self.day)["scenarios"]["TP3"]["count"],0)
+
+
+    def test_h1_never_uses_incomplete_current_hour(self):
+        prices=[100,103,101,105,102,107,104,108,106]
+        rows=[[hour*60+m,p] for hour,p in enumerate(prices) for m in range(60)]
+        now=len(prices)*3600
+        frame=self.lab._qrs_structure(rows,now,60)
+        self.assertEqual(frame["direction"],"BUY")
+        self.assertEqual(self.lab._qrs_structure(rows+[[len(prices)*60,999]],now+60,60),frame)
+
+
 if __name__ == "__main__":
     unittest.main()
