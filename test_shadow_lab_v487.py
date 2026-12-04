@@ -413,5 +413,95 @@ class ShadowLabV487Tests(unittest.TestCase):
         self.assertEqual(self.lab._qrs_structure(rows+[[len(prices)*60,999]],now+60,60),frame)
 
 
+    def _tuv_history(self, stamp, prices):
+        return [dict(time=stamp-(len(prices)-1-i)*60,close=p,high=p+.2,low=p-.2)
+                for i,p in enumerate(prices)]
+
+    def test_u_and_v_forward_only_and_spike_recovery(self):
+        stamp=1000
+        clean=self._tuv_history(stamp,[100+i*.2 for i in range(12)])
+        self.lab._discover([sig(t=stamp,day=self.day,entry=102.2,sl=98.2)],
+                           self.day,stamp,clean,None)
+        report=self.lab.report(self.day)["experiments_tuv"]
+        self.assertEqual(report["U_QUALITY_FUSION"]["groups"]["PASS"]["count"],1)
+        self.assertEqual(report["V_POST_SPIKE_RECOVERY"]["groups"]["PASS"]["count"],1)
+        prices=[100,108,100,100,100,100,100,100,100,100.2,100.4,100.6]
+        stamp=2000
+        h=self._tuv_history(stamp,prices)
+        self.lab._discover([sig(t=stamp,day=self.day,entry=100.6,sl=96.6)],
+                           self.day,stamp,h,None)
+        report=self.lab.report(self.day)
+        self.assertEqual(report["experiments_ghij"]["I_ANTI_CHASE"]["BLOCK"]["count"],1)
+        self.assertEqual(report["experiments_tuv"]["U_QUALITY_FUSION"]["groups"]["BLOCK"]["count"],1)
+        self.assertEqual(report["experiments_tuv"]["V_POST_SPIKE_RECOVERY"]["groups"]["READMIT"]["count"],1)
+        prices[-1]=108
+        stamp=3000
+        self.lab._discover([sig(t=stamp,day=self.day,entry=108,sl=104)],
+                           self.day,stamp,self._tuv_history(stamp,prices),None)
+        self.assertEqual(self.lab.report(self.day)["experiments_tuv"]["V_POST_SPIKE_RECOVERY"]["groups"]["BLOCK"]["count"],1)
+
+    def test_u_dedup_never_promotes_winner_or_missing_legacy(self):
+        stamp=1000
+        h=self._tuv_history(stamp,[100+i*.2 for i in range(12)])
+        trend=sig(t=stamp,day=self.day,entry=102.2,sl=100.2)
+        b=dict(trend,mode="B_FORECAST_M1",sl=98.2)
+        self.lab._discover([b,trend],self.day,stamp,h,None)
+        out=self.lab.report(self.day)["experiments_tuv"]["U_QUALITY_FUSION"]
+        self.assertEqual(out["raw_count"],2)
+        self.assertEqual(out["dedup_count"],1)
+        self.assertEqual(out["groups"]["BLOCK"]["count"],1)
+        self.assertEqual(out["groups"]["PASS"]["count"],0)
+        self.lab.state["trades"][self.lab._source_key(trend)].pop("research_uv")
+        self.assertEqual(self.lab.report(self.day)["experiments_tuv"]["U_QUALITY_FUSION"]["groups"]["UNKNOWN"]["count"],1)
+
+    def test_forecast_guard_original_map_survives_revision(self):
+        bad=dict(initial_bias="SELL",entry_reference_price=3691.315,
+                 invalidation=3655.598,live_bias="BUY",live_invalidation=3669.689,
+                 revision_count=1)
+        self.assertEqual(self.lab._forecast_guard_snapshot(bad)["status"],"INVALID_AT_REFERENCE")
+        self.assertEqual(self.lab._forecast_guard_snapshot(bad)["signed_distance"],-35.717)
+        self.assertEqual(self.lab._forecast_guard_snapshot(dict(initial_bias="BUY",entry_reference_price=100,invalidation=98))["status"],"CONSISTENT_AT_REFERENCE")
+        self.assertEqual(self.lab._forecast_guard_snapshot({})["status"],"UNKNOWN")
+
+    def test_t1_local_reclaim_is_isolated_and_not_retroactive(self):
+        from shadow_lab_v487 import T1_MODE
+        stamp=1000
+        prices=[105,105,104,103,102,101,100.5,101,101.2,101.5,102,103]
+        history=self._tuv_history(stamp,prices)
+        frames={n:{"direction":d} for n,d in zip(("H1","M15","M5","M1"),("BUY","BUY","SELL","RANGE"))}
+        self.lab._day(self.day)["QRS_latest"]={"time":stamp,"frames":frames}
+        args=dict(data={"symbol":"XAUUSD","close":103},day=self.day,stamp=stamp,
+                  session="EUROPE",forecast=None,m1={},history=history)
+        self.lab._t_observe(**args)
+        report=self.lab.report(self.day)
+        self.assertEqual(report["experiments_tuv"]["T1_STRUCTURAL_PULLBACK"]["scenarios"]["TP3"]["count"],1)
+        self.assertEqual(report["scenarios"]["TP3"]["count"],0)
+        self.assertEqual(report["experiments_ghij"]["J_PARTIAL_BE"]["count"],0)
+        self.assertEqual(report["experiments_qrs"]["J_BAR_COMPARISON"]["baseline_TP3"]["count"],0)
+        self.lab._t_observe(**args)
+        self.assertEqual(self.lab.report(self.day)["experiments_tuv"]["T1_STRUCTURAL_PULLBACK"]["scenarios"]["TP3"]["count"],1)
+        t=next(iter(self.lab.state["trades"].values()))
+        self.assertEqual(t["mode"],T1_MODE)
+        self.assertTrue(t["research_t"]["setup"]["forecast_independent"])
+        self.assertEqual(t["tracks"]["TP3"]["status"],"OPEN")
+        self.tick({"close":106.5,"high":107,"low":103.2},stamp+60)
+        self.assertEqual(self.lab.report(self.day)["experiments_tuv"]["T1_STRUCTURAL_PULLBACK"]["scenarios"]["TP3"]["outcomes"],{"TP":1})
+
+    def test_t2_requires_confirmed_prior_m15_and_refuses_missing_history(self):
+        from unittest.mock import patch
+        stamp=4000
+        prices=[105,105,104,103,102,101,100.5,101,101.2,101.5,102,103]
+        history=self._tuv_history(stamp,prices)
+        frames={n:{"direction":d} for n,d in zip(("H1","M15","M5","M1"),("SELL","BUY","BUY","RANGE"))}
+        self.lab._day(self.day)["QRS_latest"]={"time":stamp,"frames":frames}
+        args=dict(data={"symbol":"XAUUSD","close":103},day=self.day,stamp=stamp,
+                  session="NEWYORK",forecast=None,m1={},history=history)
+        self.lab._t_observe(**args)
+        self.assertEqual(self.lab.report(self.day)["experiments_tuv"]["T2_STRUCTURAL_REVERSAL"]["scenarios"]["TP3"]["count"],0)
+        with patch.object(self.lab,"_qrs_structure",return_value={"direction":"SELL"}):
+            self.lab._t_observe(**args)
+        self.assertEqual(self.lab.report(self.day)["experiments_tuv"]["T2_STRUCTURAL_REVERSAL"]["scenarios"]["TP3"]["count"],1)
+
+
 if __name__ == "__main__":
     unittest.main()
