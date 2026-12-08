@@ -503,5 +503,66 @@ class ShadowLabV487Tests(unittest.TestCase):
         self.assertEqual(self.lab.report(self.day)["experiments_tuv"]["T2_STRUCTURAL_REVERSAL"]["scenarios"]["TP3"]["count"],1)
 
 
+    def test_w_union_dedup_before_outcome_and_session_isolation(self):
+        from shadow_lab_v487 import O_MODE,Q_MODE
+        t=1200
+        o=dict(sig(t=t,day=self.day),mode=O_MODE,research_setup={"session":"PRE_NY"})
+        q=dict(o,time=t+.6,mode=Q_MODE)
+        q2=dict(q,time=t+60,entry=101,sl=97)
+        excluded=dict(q,time=t+120,research_setup={"session":"NEWYORK"})
+        for row in (q,o,q2,excluded):
+            self.lab._discover([row],self.day,row["time"],[],None)
+        for row,points in ((q,3),(o,-4),(q2,3),(excluded,3)):
+            trade=self.lab.state["trades"][self.lab._source_key(row)]
+            trade["tracks"]["TP3"].update(status="TP" if points>0 else "SL",exit_points=points)
+        report=self.lab.report(self.day)
+        w=report["experiments_wx"]["W_PRE_NY_OQ"]
+        self.assertEqual(w["raw_count"],3)
+        self.assertEqual(w["dedup_count"],2)
+        self.assertEqual(w["both"]["TP3"]["count"],1)
+        self.assertEqual(w["union"]["TP3"]["nominal_net_points_ex_costs"],-1)
+        self.assertEqual(w["Q_only"]["TP3"]["count"],1)
+        self.assertEqual(report["scenarios"]["TP3"]["count"],0)
+        self.assertEqual(report["experiments_nop"]["O_PRE_NY_HUNTER"]["scenarios"]["TP3"]["count"],1)
+        self.assertEqual(report["experiments_qrs"]["Q_MARKET_STRUCTURE"]["scenarios"]["TP3"]["count"],3)
+
+    def test_x_exact_timing_and_fail_closed(self):
+        import copy
+        trade=dict(sig(t=4000,day=self.day),mode="A_FORECAST_ANTICIPATORY")
+        ctx={"session":"EUROPE","price":100,"status":"REVISED","thesis":"BUY",
+             "bias":"BUY","extension_reached":False}
+        forecast={"forecast_session":"EUROPE","day_key":self.day,"symbol":"XAUUSD",
+                  "initial_bias":"BUY","live_bias":"BUY","revision_count":2,
+                  "revisions":[{"revision_number":1,"created":2000,"bias":"SELL"},
+                               {"revision_number":2,"created":3900,"bias":"BUY"}]}
+        self.assertEqual(self.lab._x_entry(trade,forecast,4000,ctx)["status"],"BLOCK")
+        self.assertEqual(self.lab._x_entry(dict(trade,time=5800),forecast,5800,ctx)["status"],"PASS")
+        self.assertEqual(self.lab._x_entry(trade,forecast,4006,ctx)["status"],"UNKNOWN")
+        self.assertEqual(self.lab._x_entry(trade,forecast,4000,dict(ctx,price=102))["status"],"UNKNOWN")
+        future=copy.deepcopy(forecast)
+        future["revisions"][1]["created"]=4001
+        self.assertEqual(self.lab._x_entry(trade,future,4000,ctx)["status"],"UNKNOWN")
+        self.assertEqual(self.lab._x_entry(trade,dict(forecast,revision_count=3),4000,ctx)["status"],"UNKNOWN")
+        self.assertEqual(self.lab._x_entry(trade,dict(forecast,day_key="2026-01-01"),4000,ctx)["status"],"UNKNOWN")
+        first=dict(forecast,revision_count=0,revisions=[])
+        self.assertEqual(self.lab._x_entry(trade,first,4000,ctx)["status"],"PASS")
+        self.lab._discover([trade],self.day,4000,[],forecast,discipline=ctx)
+        # X cannot suppress the original entry.
+        report=self.lab.report(self.day)
+        self.assertEqual(report["scenarios"]["TP3"]["count"],1)
+        self.assertEqual(report["experiments_wx"]["X_FORECAST_CHURN"]["groups"]["BLOCK"]["TP3"]["count"],1)
+
+    def test_x_report_does_not_promote_duplicate_with_known_status(self):
+        a=dict(sig(t=1200,day=self.day),mode="A_FORECAST_ANTICIPATORY")
+        b=dict(a,time=1200.6,mode="B_FORECAST_M1")
+        self.lab._discover([a,b],self.day,1201,[],None)
+        self.lab.state["trades"][self.lab._source_key(b)]["research_x"]={"status":"PASS"}
+        r=self.lab.report(self.day)["experiments_wx"]["X_FORECAST_CHURN"]
+        self.assertEqual(r["raw_count"],2)
+        self.assertEqual(r["dedup_count"],1)
+        self.assertEqual(r["groups"]["UNKNOWN"]["TP3"]["count"],1)
+        self.assertEqual(r["groups"]["PASS"]["TP3"]["count"],0)
+
+
 if __name__ == "__main__":
     unittest.main()
