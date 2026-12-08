@@ -30,6 +30,8 @@ T1_MODE = "T1_STRUCTURAL_PULLBACK_LAB_ONLY"
 T2_MODE = "T2_STRUCTURAL_REVERSAL_LAB_ONLY"
 T_MODES = (T1_MODE, T2_MODE)
 TUV_VERSION = "TUV_1"
+WX_VERSION = "WX_1"
+X_MODES = ("A_FORECAST_ANTICIPATORY", "B_FORECAST_M1")
 EXTRA_MODES = (*KLM_MODES, *NOP_MODES, Q_MODE, *T_MODES)
 QRS_VERSION = "QRS_2"
 QRS_HISTORY_MINUTES = 72 * 60
@@ -297,6 +299,8 @@ class ShadowLabV487:
             if sig.get("mode") not in (G_MODE, *EXTRA_MODES) and discipline is not None:
                 trades[key]["discipline_p"] = self._p_entry(
                     trades[key], discipline, stamp, history, forecast)
+            if sig.get("mode") in X_MODES:
+                trades[key]["research_x"] = self._x_entry(trades[key], forecast, stamp, discipline)
             changed = True
         if changed:
             if len(trades) > self.max_trades:
@@ -1122,6 +1126,99 @@ class ShadowLabV487:
         return out
 
     @staticmethod
+    def _x_entry(trade, forecast, stamp, discipline):
+        """Prospective research-only churn classification at entry; never alter orders."""
+        unknown = {"version": WX_VERSION, "status": "UNKNOWN"}
+        if not isinstance(forecast, dict) or not isinstance(discipline, dict):
+            return unknown
+        t = _float(trade.get("time"))
+        if t is None or not 0 <= stamp-t <= 5:
+            return unknown
+        session = str(discipline.get("session") or "").upper()
+        map_session = str(forecast.get("session") or "").upper().replace(" ", "").replace("_", "")
+        if session not in ("EUROPE", "NEWYORK") or map_session != session:
+            return unknown
+        count = _float(forecast.get("revision_count"))
+        revisions = forecast.get("revisions")
+        initial = str(forecast.get("initial_bias") or "").upper()
+        if (count is None or count < 0 or count != int(count) or not isinstance(revisions,list)
+                or len(revisions) != count or initial not in ("BUY","SELL")):
+            return unknown
+        prior_side = initial
+        changes = []
+        last_created = None
+        for index, rev in enumerate(revisions, 1):
+            if not isinstance(rev,dict) or rev.get("revision_number") != index:
+                return unknown
+            created = _float(rev.get("created"))
+            side = str(rev.get("bias") or "").upper()
+            if (created is None or created <= 0 or created > t
+                    or (last_created is not None and created <= last_created)
+                    or side not in ("BUY","SELL")):
+                return unknown
+            last_created = created
+            if side != prior_side:
+                changes.append(created)
+            prior_side = side
+        if str(forecast.get("live_bias") or "").upper() != prior_side:
+            return unknown
+        block = (len(changes)>=2 and changes[-1]-changes[-2]<=3600
+                 and t-changes[-1]<=1800)
+        return {"version":WX_VERSION,"status":"BLOCK" if block else "PASS",
+                "reason":"RECENT_DOUBLE_FLIP" if block else "NO_RECENT_DOUBLE_FLIP",
+                "session":session,"flip_count":len(changes),
+                "last_flip_age_seconds":round(t-changes[-1],3) if changes else None}
+
+    @staticmethod
+    def _wx_unique(rows, priority):
+        # Same receipt minute, symbol, direction and rounded entry; choose using
+        # only mode priority, timestamp and key, never realized performance.
+        selected = {}
+        for t in sorted(rows,key=lambda x:(priority.get(x.get("mode"),99),x["time"],x["key"])):
+            key=(t.get("day"),t.get("symbol"),int(t["time"]//60),t["direction"],round(t["entry"],3))
+            selected.setdefault(key,[]).append(t)
+        return selected
+
+    def _wx_report(self, day, all_trades, include_trades):
+        def stats(rows):
+            return {k:self._experiment_stats(rows,k) for k in SCENARIOS}
+        o=[t for t in all_trades if t["mode"]==O_MODE
+           and t.get("research_nop",{}).get("setup",{}).get("session")=="PRE_NY"]
+        q=[t for t in all_trades if t["mode"]==Q_MODE
+           and t.get("research_q",{}).get("session")=="PRE_NY"]
+        groups=self._wx_unique(o+q,{O_MODE:0,Q_MODE:1})
+        union=[g[0] for g in groups.values()]
+        both=[g[0] for g in groups.values() if {x["mode"] for x in g}=={O_MODE,Q_MODE}]
+        o_only=[g[0] for g in groups.values() if {x["mode"] for x in g}=={O_MODE}]
+        q_only=[g[0] for g in groups.values() if {x["mode"] for x in g}=={Q_MODE}]
+        matched=[t for t in union if t.get("J_BAR",{}).get("exit_points") is not None
+                 and t["tracks"]["TP3"]["exit_points"] is not None]
+        w={"raw_count":len(o)+len(q),"dedup_count":len(union),
+           "O":stats(o),"Q":stats(q),"union":stats(union),
+           "both":stats(both),"O_only":stats(o_only),"Q_only":stats(q_only),
+           "matched_TP3":self._experiment_stats(matched),
+           "matched_J_BAR":self._jbar_stats(matched),
+           "dedup_policy":"same minute, symbol, direction, entry; O before Q; not additional entries"}
+        if include_trades:
+            w["representatives"]=[{"key":g[0]["key"],"members":[t["key"] for t in g]}
+                                  for g in groups.values()]
+        candidates=[t for t in all_trades if t["mode"] in X_MODES]
+        unique=self._wx_unique(candidates,{X_MODES[0]:0,X_MODES[1]:1})
+        cohort=[g[0] for g in unique.values()]
+        def status(t):
+            return t.get("research_x",{}).get("status","UNKNOWN")
+        x={"baseline":stats(cohort),"raw_count":len(candidates),"dedup_count":len(cohort),
+           "groups":{k:stats([t for t in cohort if status(t)==k]) for k in ("PASS","BLOCK","UNKNOWN")},
+           "rule":"Two directional revisions within 3600s; block research entries until 1800s after latest flip.",
+           "dedup_policy":"same minute, symbol, direction, entry; A before B",
+           "forward_only":True,"unknown_policy":"Unknown is not PASS; old entries not retroactively classified."}
+        if include_trades:
+            x["decisions"]=[{"key":t["key"],**t.get("research_x",{"status":"UNKNOWN"})} for t in cohort]
+        return {"version":WX_VERSION,"execution":"SHADOW_ONLY","W_PRE_NY_OQ":w,
+                "X_FORECAST_CHURN":x,
+                "note":"W is a read-only union of O/Q; X classifies existing A/B entries prospectively. No extra entries or change to existing methods. Nominal levels before costs; not portfolio PnL."}
+
+    @staticmethod
     def _advance_j_bar(trade,hi,lo,has_range,source):
         j=trade.get("J_BAR")
         if not j or j["status"]!="OPEN":
@@ -1416,6 +1513,7 @@ class ShadowLabV487:
             "experiments_nop": self._nop_report(day, all_trades, include_trades),
             "experiments_qrs": self._qrs_report(day, all_trades, include_trades),
             "experiments_tuv": self._tuv_report(day, all_trades, include_trades),
+            "experiments_wx": self._wx_report(day, all_trades, include_trades),
             "risk_slices": slices,
             "warning": (
                 "High/low has no first-touch ordering; simultaneous stop/target "
