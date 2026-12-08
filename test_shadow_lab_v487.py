@@ -529,7 +529,8 @@ class ShadowLabV487Tests(unittest.TestCase):
     def test_x_exact_timing_and_fail_closed(self):
         import copy
         trade=dict(sig(t=4000,day=self.day),mode="A_FORECAST_ANTICIPATORY")
-        ctx={"session":"EUROPE","price":100}
+        ctx={"session":"EUROPE","price":100,"status":"REVISED","thesis":"BUY",
+             "bias":"BUY","extension_reached":False}
         forecast={"forecast_session":"EUROPE","day_key":self.day,"symbol":"XAUUSD",
                   "initial_bias":"BUY","live_bias":"BUY","revision_count":2,
                   "revisions":[{"revision_number":1,"created":2000,"bias":"SELL"},
