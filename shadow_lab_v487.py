@@ -1135,8 +1135,13 @@ class ShadowLabV487:
         if t is None or not 0 <= stamp-t <= 5:
             return unknown
         session = str(discipline.get("session") or "").upper()
-        map_session = str(forecast.get("session") or "").upper().replace(" ", "").replace("_", "")
-        if session not in ("EUROPE", "NEWYORK") or map_session != session:
+        map_session = str(forecast.get("forecast_session") or "").upper().replace(" ", "").replace("_", "")
+        price = _float(discipline.get("price"))
+        entry = _float(trade.get("entry"))
+        if (session not in ("EUROPE", "NEWYORK") or map_session != session
+                or forecast.get("day_key") != trade.get("day")
+                or forecast.get("symbol") != trade.get("symbol")
+                or price is None or entry is None or abs(price-entry) > .01):
             return unknown
         count = _float(forecast.get("revision_count"))
         revisions = forecast.get("revisions")
