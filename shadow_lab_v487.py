@@ -309,10 +309,13 @@ class ShadowLabV487:
                 trades[key]["research_x"] = self._x_entry(trades[key], forecast, stamp, discipline)
             changed = True
         if changed:
-            if len(trades) > self.max_trades:
-                sorted_keys = sorted(trades, key=lambda k: trades[k].get("time", 0))
-                for key in sorted_keys[:len(trades)-self.max_trades]:
-                    del trades[key]
+            # Preserve the old research retention budget; Z has its own cap.
+            for cohort, cap in (([k for k,t in trades.items() if t.get("mode") not in Z_MODES],self.max_trades),
+                                ([k for k,t in trades.items() if t.get("mode") in Z_MODES],400)):
+                if len(cohort)>cap:
+                    sorted_keys=sorted(cohort,key=lambda k:trades[k].get("time",0))
+                    for key in sorted_keys[:len(cohort)-cap]:
+                        del trades[key]
             self._mark()
 
     @staticmethod
