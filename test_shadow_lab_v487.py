@@ -567,7 +567,7 @@ class ShadowLabV487Tests(unittest.TestCase):
     def test_z_zones_only_confirmed_pivots_and_no_gap_bridge(self):
         minute=1000
         start=900
-        values=[104,102,100,103,105,104,101,100.2,103,106,104,103,102,104]
+        values=[104,102,100,103,105,104,101,100.2,103,106,104,103,103,104]
         rows=[(start+5*i+j,p) for i,p in enumerate(values) for j in range(5)]
         zones=self.lab._z_zones(rows,minute)
         supports=[z for z in zones if z["role"]=="SUPPORT"]
