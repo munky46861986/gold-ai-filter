@@ -32,7 +32,11 @@ T_MODES = (T1_MODE, T2_MODE)
 TUV_VERSION = "TUV_1"
 WX_VERSION = "WX_1"
 X_MODES = ("A_FORECAST_ANTICIPATORY", "B_FORECAST_M1")
-EXTRA_MODES = (*KLM_MODES, *NOP_MODES, Q_MODE, *T_MODES)
+Z1_MODE = "Z1_ZONE_REJECTION_LAB_ONLY"
+Z2_MODE = "Z2_ZONE_RETEST_LAB_ONLY"
+Z_MODES = (Z1_MODE,Z2_MODE)
+Z_VERSION = "ZONES_1"
+EXTRA_MODES = (*KLM_MODES, *NOP_MODES, Q_MODE, *T_MODES, *Z_MODES)
 QRS_VERSION = "QRS_2"
 QRS_HISTORY_MINUTES = 72 * 60
 Q_SESSION_CAP = 2
@@ -275,6 +279,8 @@ class ShadowLabV487:
             elif sig.get("mode") in T_MODES:
                 trades[key]["research_t"] = {"version": TUV_VERSION,
                                                "setup": sig.get("research_setup", {})}
+            elif sig.get("mode") in Z_MODES:
+                trades[key]["research_z"] = sig.get("research_setup", {})
             elif sig.get("mode") in NOP_MODES:
                 trades[key]["research_nop"] = {
                     "version": NOP_VERSION, "setup": sig.get("research_setup", {})
@@ -303,10 +309,13 @@ class ShadowLabV487:
                 trades[key]["research_x"] = self._x_entry(trades[key], forecast, stamp, discipline)
             changed = True
         if changed:
-            if len(trades) > self.max_trades:
-                sorted_keys = sorted(trades, key=lambda k: trades[k].get("time", 0))
-                for key in sorted_keys[:len(trades)-self.max_trades]:
-                    del trades[key]
+            # Preserve the old research retention budget; Z has its own cap.
+            for cohort, cap in (([k for k,t in trades.items() if t.get("mode") not in Z_MODES],self.max_trades),
+                                ([k for k,t in trades.items() if t.get("mode") in Z_MODES],400)):
+                if len(cohort)>cap:
+                    sorted_keys=sorted(cohort,key=lambda k:trades[k].get("time",0))
+                    for key in sorted_keys[:len(cohort)-cap]:
+                        del trades[key]
             self._mark()
 
     @staticmethod
@@ -907,7 +916,7 @@ class ShadowLabV487:
         # S: prospective selection of G/N setups, not an extra virtual order.
         for t in self.state["trades"].values():
             if (t.get("day")!=day or t.get("symbol")!=symbol or "research_rs" in t
-                    or t.get("mode") in T_MODES
+                    or t.get("mode") in (*T_MODES,*Z_MODES)
                     or "J_BAR" not in t or not 0<=stamp-t["time"]<=5
                     or close is None or abs(t["entry"]-close)>.01):
                 continue
@@ -1224,6 +1233,184 @@ class ShadowLabV487:
                 "note":"W is a read-only union of O/Q; X classifies existing A/B entries prospectively. No extra entries or change to existing methods. Nominal levels before costs; not portfolio PnL."}
 
     @staticmethod
+    def _z_zones(rows, minute):
+        """Frozen prior zones from complete receipt-minute close buckets, not OHLC.
+        A 30-minute exclusion means a zone was known before any eligible breakout."""
+        end=(minute-30)//5
+        buckets={}
+        for m,p in rows:
+            k=m//5
+            if end-72<=k<end:
+                buckets.setdefault(k,[]).append((m,p))
+        bars={}
+        for k,values in buckets.items():
+            if [r[0] for r in values]==list(range(k*5,k*5+5)):
+                bars[k]=(max(r[1] for r in values),min(r[1] for r in values))
+        if len(bars)<12:
+            return None
+        pivots={"SUPPORT":[],"RESISTANCE":[]}
+        for k in sorted(bars):
+            if k-1 not in bars or k+1 not in bars:
+                continue
+            h,l=bars[k]
+            if h>max(bars[k-1][0],bars[k+1][0]):
+                pivots["RESISTANCE"].append((h,k))
+            if l<min(bars[k-1][1],bars[k+1][1]):
+                pivots["SUPPORT"].append((l,k))
+        zones=[]
+        for role,points in pivots.items():
+            clusters=[]
+            for p,k in sorted(points):
+                if not clusters or p-clusters[-1][0][0]>2:
+                    clusters.append([])
+                clusters[-1].append((p,k))
+            for group in clusters:
+                touches=[]
+                for k in sorted(x[1] for x in group):
+                    if not touches or k-touches[-1]>=3:
+                        touches.append(k)
+                if len(touches)<2:
+                    continue
+                zones.append({"role":role,"low":round(group[0][0]-.5,3),
+                              "high":round(group[-1][0]+.5,3),
+                              "touches":len(touches),"pivot_buckets":touches,
+                              "known_before_minute":end*5,
+                              "source":"COMPLETE_5M_RECEIPT_CLOSE_PIVOTS"})
+        return zones
+
+    @staticmethod
+    def _z_candidates(zones, prices):
+        """Prices: 26 consecutive completed minutes plus current receipt close.
+        Return causal pattern candidates; no future candles or outcome selection."""
+        out=[]
+        if len(prices)!=27:
+            return out
+        for z in zones:
+            for mode in Z_MODES:
+                direction=("BUY" if z["role"]=="SUPPORT" else "SELL") if mode==Z1_MODE else (
+                    "BUY" if z["role"]=="RESISTANCE" else "SELL")
+                sign=_sign(direction)
+                x=[sign*p for p in prices]
+                lo,hi=sorted((sign*z["low"],sign*z["high"]))
+                threshold=hi+.3
+                if not x[-2]<=threshold<x[-1]<=hi+2.5:
+                    continue
+                recent=x[-5:-1]
+                if not any(lo<=p<=hi for p in recent) or min(recent)<lo-.5:
+                    continue
+                if mode==Z2_MODE:
+                    breaks=[i for i in range(1,23) if x[i-1]<=hi and x[i]>threshold]
+                    if not breaks:
+                        continue
+                    b=breaks[-1]
+                    if min(x[b:])<lo-.5 or not any(lo<=p<=hi for p in x[b+1:-1][-4:]):
+                        continue
+                out.append({"mode":mode,"direction":direction,"zone":z,
+                            "distance":round(x[-1]-hi,3),
+                            "break_minutes_ago":26-b if mode==Z2_MODE else None})
+        return sorted(out,key=lambda a:(a["distance"],-a["zone"]["touches"],
+                                       a["zone"]["low"],a["mode"]))
+
+    def _z_observe(self, *, data, day, stamp, session, forecast, m1, history):
+        row=self._day(day)
+        counts=row.setdefault("Z_reasons",{})
+        def record(mode,reason):
+            d=counts.setdefault(mode,{})
+            d[reason]=d.get(reason,0)+1
+        if session not in ("EUROPE","PRE_NY","NEWYORK"):
+            return
+        close=_float(data.get("close"))
+        symbol=str(data.get("symbol") or "XAUUSD").upper()
+        minute=int(stamp//60)
+        rows=self.state.get("QRS_minutes",{}).get(symbol,[])
+        past=[r for r in rows if r[0]<minute]
+        recent=past[-26:]
+        zones=self._z_zones(past,minute)
+        series=self._nop_history(history,stamp,close)
+        valid=(zones is not None and series is not None and
+               [r[0] for r in recent]==list(range(minute-26,minute)))
+        candidates=self._z_candidates(zones,[r[1] for r in recent]+[close]) if valid else []
+        # Z3 uses the same causal zone geometry, not an extra virtual entry.
+        # Missing context stays unknown and is never filled retrospectively.
+        for t in self.state["trades"].values():
+            if (t.get("mode")!=T1_MODE or t.get("day")!=day or t.get("symbol")!=symbol
+                    or "research_z3" in t or not 0<=stamp-t["time"]<=5
+                    or close is None or abs(close-t["entry"])>.01):
+                continue
+            matching=[c for c in candidates if c["direction"]==t["direction"]]
+            t["research_z3"]={"version":Z_VERSION,"status":
+                "UNKNOWN" if not valid else "PASS" if matching else "BLOCK",
+                "context":matching[0] if matching else None}
+        row["Z_latest"]={"time":stamp,"symbol":symbol,"zone_count":len(zones or []),
+                         "history_ready":bool(valid),"zones":zones or []}
+        for mode in Z_MODES:
+            if not valid:
+                record(mode,"HISTORY_OR_GAP")
+                continue
+            options=[c for c in candidates if c["mode"]==mode]
+            if not options:
+                record(mode,"NO_ZONE_REACTION")
+                continue
+            c=options[0]
+            direction=c["direction"]
+            sign=_sign(direction)
+            if m1.get("confirmed") is not True or str(m1.get("direction") or "").upper()!=direction:
+                record(mode,"M1_NOT_CONFIRMED")
+                continue
+            if self._anti_chase(history,direction)["status"]!="PASS":
+                record(mode,"ANTI_CHASE_OR_UNKNOWN")
+                continue
+            _,highs,lows=series
+            z=c["zone"]
+            sl=round(min(z["low"],min(lows[-4:]))-.5 if sign==1 else
+                     max(z["high"],max(highs[-4:]))+.5,3)
+            risk=round(sign*(close-sl),3)
+            if not 2<=risk<=8:
+                record(mode,"RISK_OUTSIDE_2_TO_8")
+                continue
+            existing=[t for t in self.state["trades"].values() if t.get("day")==day
+                      and t.get("symbol")==symbol and t.get("mode")==mode]
+            if len(existing)>=6 or sum(t.get("research_z",{}).get("session")==session for t in existing)>=2:
+                record(mode,"RESEARCH_CAP")
+                continue
+            if any(t["tracks"]["TP3"]["status"]=="OPEN" for t in existing):
+                record(mode,"VIRTUAL_POSITION_OPEN")
+                continue
+            if existing and stamp-max(t["time"] for t in existing)<1200:
+                record(mode,"COOLDOWN")
+                continue
+            setup={**c,"session":session,"version":Z_VERSION,
+                   "frames":row.get("QRS_latest",{}).get("frames",{}),
+                   "forecast_independent":True}
+            sig={"day":day,"symbol":symbol,"mode":mode,"direction":direction,
+                 "time":stamp,"entry":close,"sl":sl,"tp1":close+sign*3,
+                 "score":_float(m1.get("score")),"execution":"SHADOW_ONLY","research_setup":setup}
+            self._discover([sig],day,stamp,history,forecast)
+            record(mode,"GENERATED" if self._source_key(sig) in self.state["trades"] else "NOT_IMPORTED")
+
+    def _z_report(self,day,all_trades,include_trades):
+        def stats(rows):
+            return {k:self._experiment_stats(rows,k) for k in SCENARIOS}
+        out={"version":Z_VERSION,"execution":"SHADOW_ONLY",
+             "note":"Forward prototypes. Zones from receipt close proxies; 6h lookback, 30min exclusion, 2 separated pivots. Z3 is a slice of T1, not a new order. No historical profitability validation or costs."}
+        for mode,label in ((Z1_MODE,"Z1_REJECTION"),(Z2_MODE,"Z2_BREAK_RETEST")):
+            trades=[t for t in all_trades if t["mode"]==mode]
+            out[label]={"scenarios":stats(trades),"J_BAR":self._jbar_stats(trades),
+                        "reasons":self._day(day).get("Z_reasons",{}).get(mode,{})}
+            if include_trades:
+                out[label]["trades"]=sorted(trades,key=lambda t:t["time"])[-100:]
+        base=[t for t in all_trades if t["mode"]==T1_MODE]
+        def status(t):
+            return t.get("research_z3",{}).get("status","UNKNOWN")
+        selected=[t for t in base if status(t)=="PASS"]
+        out["Z3_ZONE_T1"]={"baseline":stats(base),
+            "groups":{k:stats([t for t in base if status(t)==k]) for k in ("PASS","BLOCK","UNKNOWN")},
+            "selected":stats(selected),"J_BAR":self._jbar_stats(selected),"forward_only":True}
+        if include_trades:
+            out["Z3_ZONE_T1"]["decisions"]=[{"key":t["key"],**t.get("research_z3",{"status":"UNKNOWN"})} for t in base]
+        return out
+
+    @staticmethod
     def _advance_j_bar(trade,hi,lo,has_range,source):
         j=trade.get("J_BAR")
         if not j or j["status"]!="OPEN":
@@ -1465,6 +1652,8 @@ class ShadowLabV487:
                               forecast=forecast,bias=bias,m1=m1,history=history,discipline=discipline)
             self._t_observe(data=data,day=day,stamp=stamp,session=session,
                             forecast=forecast,m1=m1,history=history)
+            self._z_observe(data=data,day=day,stamp=stamp,session=session,
+                            forecast=forecast,m1=m1,history=history)
             self._diagnose(day=day, session=session, forecast=forecast,
                            bias=bias, m1=m1, history=history,
                            close=_float(data.get("close")), stamp=stamp)
@@ -1519,6 +1708,7 @@ class ShadowLabV487:
             "experiments_qrs": self._qrs_report(day, all_trades, include_trades),
             "experiments_tuv": self._tuv_report(day, all_trades, include_trades),
             "experiments_wx": self._wx_report(day, all_trades, include_trades),
+            "experiments_z": self._z_report(day, all_trades, include_trades),
             "risk_slices": slices,
             "warning": (
                 "High/low has no first-touch ordering; simultaneous stop/target "

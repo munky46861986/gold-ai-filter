@@ -564,5 +564,84 @@ class ShadowLabV487Tests(unittest.TestCase):
         self.assertEqual(r["groups"]["PASS"]["TP3"]["count"],0)
 
 
+    def test_z_zones_only_confirmed_pivots_and_no_gap_bridge(self):
+        minute=1000
+        start=900
+        values=[104,102,100,103,105,104,101,100.2,103,106,104,103,103,104]
+        rows=[(start+5*i+j,p) for i,p in enumerate(values) for j in range(5)]
+        zones=self.lab._z_zones(rows,minute)
+        supports=[z for z in zones if z["role"]=="SUPPORT"]
+        self.assertEqual(len(supports),1)
+        self.assertEqual(supports[0]["touches"],2)
+        self.assertEqual(supports[0]["known_before_minute"],970)
+        # Excluded interval and future price cannot manufacture a prior zone.
+        self.assertEqual(zones,self.lab._z_zones(rows+[(m,99) for m in range(970,1010)],minute))
+        gap=[r for r in rows if r[0]!=start+5*6]
+        self.assertFalse(any(z["role"]=="SUPPORT" for z in self.lab._z_zones(gap,minute)))
+
+    def test_z_rejection_retest_and_invalidated_break(self):
+        from shadow_lab_v487 import Z1_MODE,Z2_MODE
+        support={"role":"SUPPORT","low":99.5,"high":100.5,"touches":2}
+        resistance=dict(support,role="RESISTANCE")
+        reject=[102]*24+[100.2,100.3,101.2]
+        self.assertTrue(any(c["mode"]==Z1_MODE and c["direction"]=="BUY"
+                            for c in self.lab._z_candidates([support],reject)))
+        retest=[98]*10+[102]*14+[100.2,100.3,101.2]
+        self.assertTrue(any(c["mode"]==Z2_MODE and c["direction"]=="BUY"
+                            for c in self.lab._z_candidates([resistance],retest)))
+        invalid=retest[:]
+        invalid[22]=98
+        self.assertFalse(any(c["mode"]==Z2_MODE and c["direction"]=="BUY"
+                             for c in self.lab._z_candidates([resistance],invalid)))
+        self.assertFalse(any(c["mode"]==Z2_MODE for c in self.lab._z_candidates([resistance],reject)))
+        sell=[200-p for p in reject]
+        self.assertTrue(any(c["mode"]==Z1_MODE and c["direction"]=="SELL"
+                            for c in self.lab._z_candidates([resistance],sell)))
+
+    def test_z_observe_isolation_and_t1_forward_slice(self):
+        from unittest.mock import patch
+        from shadow_lab_v487 import T1_MODE,Z1_MODE
+        minute=1000
+        stamp=minute*60
+        prices=[102]*24+[100.2,100.3,101.2]
+        self.lab.state["QRS_minutes"]={"XAUUSD":[[minute-26+i,p] for i,p in enumerate(prices[:-1])]}
+        h=self._tuv_history(stamp,prices[-12:])
+        t=dict(sig(t=stamp,day=self.day,entry=101.2,sl=97.2),mode=T1_MODE)
+        self.lab._discover([t],self.day,stamp,h,None)
+        zone={"role":"SUPPORT","low":99.5,"high":100.5,"touches":2}
+        args=dict(data={"symbol":"XAUUSD","close":101.2},day=self.day,stamp=stamp,
+                  session="EUROPE",forecast=None,m1={"confirmed":True,"direction":"BUY","score":6},history=h)
+        with patch.object(self.lab,"_z_zones",return_value=[zone]):
+            self.lab._z_observe(**args)
+            self.lab._z_observe(**args)
+        report=self.lab.report(self.day)
+        z=report["experiments_z"]
+        self.assertEqual(z["Z1_REJECTION"]["scenarios"]["TP3"]["count"],1)
+        self.assertEqual(z["Z3_ZONE_T1"]["selected"]["TP3"]["count"],1)
+        self.assertEqual(report["experiments_tuv"]["T1_STRUCTURAL_PULLBACK"]["scenarios"]["TP3"]["count"],1)
+        self.assertEqual(report["scenarios"]["TP3"]["count"],0)
+        self.assertEqual(report["experiments_ghij"]["J_PARTIAL_BE"]["count"],0)
+        self.assertEqual(report["experiments_qrs"]["J_BAR_COMPARISON"]["baseline_TP3"]["count"],0)
+        self.tick({"close":104.4,"high":104.6,"low":103},stamp+60)
+        self.assertEqual(self.lab.report(self.day)["experiments_z"]["Z1_REJECTION"]["scenarios"]["TP3"]["outcomes"],{"TP":1})
+
+    def test_z_missing_minute_unknown_no_entry(self):
+        from unittest.mock import patch
+        from shadow_lab_v487 import T1_MODE
+        minute=1000
+        stamp=minute*60
+        prices=[102]*24+[100.2,100.3,101.2]
+        self.lab.state["QRS_minutes"]={"XAUUSD":[[minute-26+i,p] for i,p in enumerate(prices[:-1]) if i!=12]}
+        h=self._tuv_history(stamp,prices[-12:])
+        t=dict(sig(t=stamp,day=self.day,entry=101.2,sl=97.2),mode=T1_MODE)
+        self.lab._discover([t],self.day,stamp,h,None)
+        with patch.object(self.lab,"_z_zones",return_value=[{"role":"SUPPORT","low":99.5,"high":100.5,"touches":2}]):
+            self.lab._z_observe(data={"symbol":"XAUUSD","close":101.2},day=self.day,stamp=stamp,
+                                session="EUROPE",forecast=None,m1={"confirmed":True,"direction":"BUY"},history=h)
+        z=self.lab.report(self.day)["experiments_z"]
+        self.assertEqual(z["Z1_REJECTION"]["scenarios"]["TP3"]["count"],0)
+        self.assertEqual(z["Z3_ZONE_T1"]["groups"]["UNKNOWN"]["TP3"]["count"],1)
+
+
 if __name__ == "__main__":
     unittest.main()
