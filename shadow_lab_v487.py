@@ -913,7 +913,7 @@ class ShadowLabV487:
         # S: prospective selection of G/N setups, not an extra virtual order.
         for t in self.state["trades"].values():
             if (t.get("day")!=day or t.get("symbol")!=symbol or "research_rs" in t
-                    or t.get("mode") in T_MODES
+                    or t.get("mode") in (*T_MODES,*Z_MODES)
                     or "J_BAR" not in t or not 0<=stamp-t["time"]<=5
                     or close is None or abs(t["entry"]-close)>.01):
                 continue
