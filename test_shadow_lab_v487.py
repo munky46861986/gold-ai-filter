@@ -643,5 +643,106 @@ class ShadowLabV487Tests(unittest.TestCase):
         self.assertEqual(z["Z3_ZONE_T1"]["groups"]["UNKNOWN"]["TP3"]["count"],1)
 
 
+    def _aa_fixture(self, direction="BUY", wide=False):
+        stamp=1200
+        h=self._tuv_history(stamp,[100]*12)
+        if wide:
+            h[-1].update(high=103,low=97)
+        row=sig(t=stamp,day=self.day,direction=direction,entry=100,
+                sl=96 if direction=="BUY" else 104)
+        self.lab._discover([row],self.day,stamp,h,None)
+        return self.lab.state["trades"][self.lab._source_key(row)]
+
+    def test_aa_structural_trail_next_minute_and_ratchet(self):
+        from shadow_lab_v487 import AA_MODES
+        t=self._aa_fixture()
+        a=t["research_aa"]["tracks"][AA_MODES[0]]
+        self.tick({"close":104,"high":105,"low":99},1260)
+        self.assertEqual(a["stop_points"],0)
+        self.assertEqual(a["status"],"OPEN")
+        self.tick({"close":102,"high":104,"low":101},1320)
+        self.tick({"close":105,"high":106,"low":101},1380)
+        self.assertEqual(a["stop_points"],1.5)
+        self.assertEqual(a["status"],"OPEN")
+        self.tick({"close":101,"high":104,"low":100.5},1440)
+        self.assertEqual(a["exit_points"],1.5)
+        self.assertEqual(a["status"],"PROFIT_STOP")
+        self.assertEqual(t["tracks"]["TP3"]["exit_points"],3)
+
+    def test_aa_partial_weights_and_progressive_stop(self):
+        from shadow_lab_v487 import AA_MODES
+        t=self._aa_fixture()
+        a=t["research_aa"]["tracks"][AA_MODES[1]]
+        self.tick({"close":104,"high":104.5,"low":99},1260)
+        self.assertEqual(a["stage"],1)
+        self.assertEqual(a["realized_points"],1.5)
+        self.assertEqual(a["stop_points"],0)
+        self.tick({"close":110,"high":110.5,"low":102},1320)
+        self.assertEqual(a["stage"],2)
+        self.assertEqual(a["stop_points"],3)
+        self.assertEqual(a["realized_points"],3.75)
+        self.tick({"close":102,"high":106,"low":101},1380)
+        self.assertEqual(a["exit_points"],4.5)
+
+    def test_aa_volatility_be_delayed_sell(self):
+        from shadow_lab_v487 import AA_MODES
+        t=self._aa_fixture("SELL",wide=True)
+        a=t["research_aa"]["tracks"][AA_MODES[2]]
+        self.assertEqual(a["be_trigger"],6)
+        self.tick({"close":96,"high":101,"low":95},1260)
+        self.assertEqual(a["stop_points"],-4)
+        self.tick({"close":94,"high":99,"low":93},1320)
+        self.assertEqual(a["stop_points"],0)
+        self.tick({"close":100.2,"high":101,"low":95},1380)
+        self.assertEqual(a["exit_points"],0)
+        self.assertEqual(a["status"],"BE")
+
+    def test_aa_ambiguity_gap_and_no_retroactive_track(self):
+        from shadow_lab_v487 import AA_MODES
+        t=self._aa_fixture()
+        a=t["research_aa"]["tracks"]
+        self.tick({"close":105,"high":110,"low":95},1260)
+        self.assertEqual(a[AA_MODES[1]]["status"],"AMBIGUOUS")
+        self.assertEqual(a[AA_MODES[2]]["status"],"AMBIGUOUS")
+        self.assertIsNone(a[AA_MODES[1]]["exit_points"])
+        self.assertEqual(a[AA_MODES[0]]["status"],"SL")
+        row=sig(t=1500,day=self.day)
+        self.lab._discover([row],self.day,1500,self._tuv_history(1500,[100]*12),None)
+        t2=self.lab.state["trades"][self.lab._source_key(row)]
+        self.tick({"close":110,"high":111,"low":109},1620)
+        self.assertTrue(all(x["status"]=="UNKNOWN_DATA_GAP" for x in t2["research_aa"]["tracks"].values()))
+        del t2["research_aa"]
+        self.assertEqual(self.lab.report(self.day)["experiments_aa"][AA_MODES[0]]["all"]["outcomes"]["UNKNOWN_ENTRY_CONTEXT"],1)
+
+    def test_aa_report_dedup_before_selection_and_matched(self):
+        from shadow_lab_v487 import AA_MODES
+        t=self._aa_fixture()
+        other=dict(sig(t=1200,day=self.day),mode="A_FORECAST_ANTICIPATORY")
+        self.lab._discover([other],self.day,1200,self._tuv_history(1200,[100]*12),None)
+        self.tick({"close":95,"high":99,"low":94},1260)
+        report=self.lab.report(self.day)
+        aa=report["experiments_aa"]
+        self.assertEqual(aa["raw_count"],2)
+        self.assertEqual(aa["dedup_count"],1)
+        self.assertEqual(aa["common_matched"]["count"],1)
+        for mode in AA_MODES:
+            self.assertEqual(aa[mode]["matched"]["nominal_net_points_ex_costs"],-4)
+            self.assertEqual(aa[mode]["matched_TP3"]["count"],1)
+        self.assertEqual(report["scenarios"]["TP3"]["count"],2)
+        self.assertEqual(aa["representative_keys"],[t["key"]])
+
+    def test_guard_range_uses_original_bounds_and_reference(self):
+        f={"initial_bias":"RANGE","entry_reference_price":3771.855,
+           "working_low":3782.203,"working_high":3826.187,
+           "live_bias":"SELL","live_working_low":3731.501,"live_working_high":3799.55}
+        g=self.lab._forecast_guard_snapshot(f)
+        self.assertEqual(g["status"],"INVALID_AT_REFERENCE")
+        self.assertEqual(g["signed_distance"],-10.348)
+        self.assertEqual(g["outside_side"],"BELOW")
+        self.assertEqual(self.lab._forecast_guard_snapshot(dict(f,entry_reference_price=3830))["outside_side"],"ABOVE")
+        self.assertEqual(self.lab._forecast_guard_snapshot(dict(f,entry_reference_price=3782.203))["status"],"CONSISTENT_AT_REFERENCE")
+        self.assertEqual(self.lab._forecast_guard_snapshot(dict(f,working_high=3700))["status"],"UNKNOWN")
+
+
 if __name__ == "__main__":
     unittest.main()
