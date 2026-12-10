@@ -14,6 +14,8 @@ from datetime import datetime
 from zoneinfo import ZoneInfo
 
 SCENARIOS = ("TP3", "TP6_BE3", "TP9_BE3")
+AA_VERSION = "AA_1"
+AA_MODES = ("AA1_STRUCTURAL_TRAIL","AA2_PROGRESSIVE_PARTIAL","AA3_VOLATILITY_BE")
 FINAL = {"TP", "SL", "BE", "AMBIGUOUS", "EXPIRED"}
 VERSION = "48.7-LAB-ONLY"
 G_MODE = "G_PULLBACK_LAB_ONLY"
@@ -307,6 +309,7 @@ class ShadowLabV487:
                     trades[key], discipline, stamp, history, forecast)
             if sig.get("mode") in X_MODES:
                 trades[key]["research_x"] = self._x_entry(trades[key], forecast, stamp, discipline)
+            trades[key]["research_aa"] = self._aa_init(trades[key],history,stamp)
             changed = True
         if changed:
             # Preserve the old research retention budget; Z has its own cap.
@@ -992,6 +995,15 @@ class ShadowLabV487:
             return {"status": "UNKNOWN"}
         side = str(forecast.get("initial_bias") or forecast.get("bias") or "").upper()
         price = _float(forecast.get("entry_reference_price"))
+        if side == "RANGE":
+            lo,hi=_float(forecast.get("working_low")),_float(forecast.get("working_high"))
+            if price is None or lo is None or hi is None or not 0<lo<hi or price<=0:
+                return {"status":"UNKNOWN"}
+            gap=min(price-lo,hi-price)
+            return {"status":"INVALID_AT_REFERENCE" if gap<0 else "CONSISTENT_AT_REFERENCE",
+                    "side":side,"reference":price,"working_low":lo,"working_high":hi,
+                    "signed_distance":round(gap,3),"outside_side":
+                    "BELOW" if price<lo else "ABOVE" if price>hi else None}
         level = _float(forecast.get("invalidation"))
         if side not in ("BUY", "SELL") or price is None or level is None or min(price,level)<=0:
             return {"status": "UNKNOWN"}
@@ -1411,6 +1423,133 @@ class ShadowLabV487:
         return out
 
     @staticmethod
+    def _aa_init(trade,history,stamp):
+        # Only new, timely entries with verified entry context, never backfill.
+        series=ShadowLabV487._nop_history(history,stamp,trade["entry"])
+        if not 0<=stamp-trade["time"]<=5 or series is None:
+            return {"version":AA_VERSION,"status":"UNKNOWN_ENTRY_CONTEXT"}
+        _,highs,lows=series
+        trigger=round(max(3,min(6,max(h-l for h,l in zip(highs,lows)))),3)
+        return {"version":AA_VERSION,"status":"TRACKING","entry_be_trigger":trigger,
+                "tracks":{mode:{"status":"OPEN","exit_points":None,"observations":0,
+                    "last_minute":int(stamp//60),"stop_points":-trade["risk_points"],
+                    "stage":0,"realized_points":0.0,"recent_closes":[],"be_trigger":trigger}
+                    for mode in AA_MODES}}
+
+    @staticmethod
+    def _advance_aa(trade,hi,lo,close,has_range,stamp):
+        """Independent forward exit hypotheses. Ratchets become active next minute.
+        Missing observations and ambiguous stop/target order are not wins or losses."""
+        aa=trade.get("research_aa",{})
+        if aa.get("version")!=AA_VERSION:
+            return False
+        minute=int(stamp//60)
+        sign=_sign(trade["direction"])
+        entry=trade["entry"]
+        fav=round(hi-entry if sign==1 else entry-lo,6)
+        worst=round(lo-entry if sign==1 else entry-hi,6)
+        c=round(sign*(close-entry),6)
+        changed=False
+        for mode,track in aa.get("tracks",{}).items():
+            if track["status"]!="OPEN" or minute<=track["last_minute"]:
+                continue
+            changed=True
+            if minute!=track["last_minute"]+1 or not has_range:
+                track["status"]="UNKNOWN_DATA_GAP"
+                continue
+            track["last_minute"]=minute
+            track["observations"]+=1
+            if track["observations"]>180:
+                track["status"]="EXPIRED"
+                continue
+            stop=track["stop_points"]
+            stage=track["stage"]
+            targets=(3,9,21) if mode==AA_MODES[1] else (9,) if mode==AA_MODES[2] else ()
+            weights=(.5,.25,.25)
+            hit=stage<len(targets) and fav>=targets[stage]
+            if worst<=stop and hit:
+                track["status"]="AMBIGUOUS"
+                continue
+            if worst<=stop:
+                remaining=1-sum(weights[:stage]) if mode==AA_MODES[1] else 1
+                net=round(track["realized_points"]+remaining*stop,3)
+                track["exit_points"]=net
+                track["status"]="PROFIT_STOP" if net>0 else "BE" if net==0 else "SL"
+                continue
+            if mode==AA_MODES[0]:
+                closes=(track["recent_closes"]+[c])[-3:]
+                track["recent_closes"]=closes
+                if c>=3:
+                    track["stage"]=1
+                    track["stop_points"]=max(stop,0)
+                if track["stage"] and len(closes)==3 and closes[1]<min(closes[0],closes[2]):
+                    candidate=round(closes[1]-.5,3)
+                    if candidate<c:
+                        track["stop_points"]=max(track["stop_points"],candidate)
+            elif mode==AA_MODES[1]:
+                while track["stage"]<3 and fav>=targets[track["stage"]]:
+                    i=track["stage"]
+                    track["realized_points"]=round(track["realized_points"]+targets[i]*weights[i],3)
+                    track["stage"]+=1
+                if track["stage"]==3:
+                    track["exit_points"]=track["realized_points"]
+                    track["status"]="TP_ALL"
+                elif track["stage"]>stage:
+                    # At close below new stop, no invented stop-price execution:
+                    # mark unknown rather than assign a favorable fill.
+                    new_stop=0 if track["stage"]==1 else 3
+                    if c<=new_stop:
+                        track["status"]="AMBIGUOUS"
+                    else:
+                        track["stop_points"]=max(stop,new_stop)
+            elif mode==AA_MODES[2]:
+                if hit:
+                    track["exit_points"]=9.0
+                    track["status"]="TP"
+                elif c>=track["be_trigger"]:
+                    track["stop_points"]=max(stop,0)
+                    track["stage"]=1
+        return changed
+
+    def _aa_report(self,day,all_trades,include_trades):
+        priority={m:i for i,m in enumerate(("TREND_CONTINUATION","RANGE_M1_SCOUT",
+                    "B_FORECAST_M1","D_EARLY_REVERSAL","A_FORECAST_ANTICIPATORY"))}
+        unique={}
+        for t in sorted(all_trades,key=lambda x:(priority.get(x["mode"],99),x["time"],x["key"])):
+            unique.setdefault((t["symbol"],round(t["time"]),t["direction"],round(t["entry"],3)),t)
+        cohort=list(unique.values())
+        def track(t,mode):
+            return t.get("research_aa",{}).get("tracks",{}).get(mode,{"status":"UNKNOWN_ENTRY_CONTEXT","exit_points":None})
+        def stats(rows,mode):
+            tracks=[track(t,mode) for t in rows]
+            known=[x["exit_points"] for x in tracks if x["exit_points"] is not None]
+            return {"count":len(rows),"outcomes":dict(Counter(x["status"] for x in tracks)),
+                    "resolved_count":len(known),"nominal_net_points_ex_costs":round(sum(known),3)}
+        out={"version":AA_VERSION,"execution":"SHADOW_ONLY","raw_count":len(all_trades),
+             "dedup_count":len(cohort),"forward_only":True,
+             "note":"No new entries. Same rounded second/symbol/direction/entry; fixed priority before outcomes. Next-minute stop activation; valid contiguous high/low required, no gap interpolation. 180 observations then unresolved expiry. Nominal levels before costs; no broker fills.",
+             "rules":{"AA1_STRUCTURAL_TRAIL":"Close +3 activates BE; confirmed three-close swing ratchets stop with 0.5 buffer.",
+                      "AA2_PROGRESSIVE_PARTIAL":"50% at 3, 25% at 9, 25% at 21; remaining stop BE then +3, effective next minute.",
+                      "AA3_VOLATILITY_BE":"TP9; BE only after close reaches entry-time max bar range clipped to 3..6."}}
+        for mode in AA_MODES:
+            matched=[t for t in cohort if track(t,mode)["exit_points"] is not None and
+                     t["tracks"]["TP3"]["exit_points"] is not None]
+            out[mode]={"all":stats(cohort,mode),"matched":stats(matched,mode),
+                       "matched_TP3":self._experiment_stats(matched),
+                       "by_origin":{name:stats([t for t in cohort if t["mode"]==name],mode)
+                                    for name in sorted({t["mode"] for t in cohort})}}
+        common=[t for t in cohort if all(track(t,m)["exit_points"] is not None for m in AA_MODES)
+                and all(t["tracks"][m]["exit_points"] is not None for m in SCENARIOS)
+                and t.get("J_BAR",{}).get("exit_points") is not None]
+        out["common_matched"]={"count":len(common),
+                               **{m:stats(common,m) for m in AA_MODES},
+                               **{m:self._experiment_stats(common,m) for m in SCENARIOS},
+                               "J_BAR":self._jbar_stats(common)}
+        if include_trades:
+            out["representative_keys"]=[t["key"] for t in cohort]
+        return out
+
+    @staticmethod
     def _advance_j_bar(trade,hi,lo,has_range,source):
         j=trade.get("J_BAR")
         if not j or j["status"]!="OPEN":
@@ -1586,6 +1725,8 @@ class ShadowLabV487:
             if trade.get("symbol") != symbol or stamp <= (
                     _float(trade.get("time"), 0) or 0):
                 continue
+            if self._advance_aa(trade,hi,lo,close,has_range,stamp):
+                changed = True
             if self._advance_j(trade, close):
                 changed = True
             if self._advance_j_bar(trade,hi,lo,has_range,source):
@@ -1709,6 +1850,7 @@ class ShadowLabV487:
             "experiments_tuv": self._tuv_report(day, all_trades, include_trades),
             "experiments_wx": self._wx_report(day, all_trades, include_trades),
             "experiments_z": self._z_report(day, all_trades, include_trades),
+            "experiments_aa": self._aa_report(day, all_trades, include_trades),
             "risk_slices": slices,
             "warning": (
                 "High/low has no first-touch ordering; simultaneous stop/target "
