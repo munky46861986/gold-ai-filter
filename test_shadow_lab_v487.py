@@ -744,5 +744,70 @@ class ShadowLabV487Tests(unittest.TestCase):
         self.assertEqual(self.lab._forecast_guard_snapshot(dict(f,working_high=3700))["status"],"UNKNOWN")
 
 
+    def test_aa3_target_remains_active_after_be_both_directions(self):
+        from shadow_lab_v487 import AA_MODES
+        for direction in ("BUY","SELL"):
+            with self.subTest(direction=direction):
+                self.lab.state["trades"].clear()
+                t=self._aa_fixture(direction,wide=True)
+                a=t["research_aa"]["tracks"][AA_MODES[2]]
+                sign=1 if direction=="BUY" else -1
+                def bar(close,low,high,stamp):
+                    p=[100+sign*x for x in (low,high)]
+                    self.tick({"close":100+sign*close,"low":min(p),"high":max(p)},stamp)
+                bar(6,1,7,1260)
+                self.assertEqual(a["stage"],1)
+                self.assertEqual(a["stop_points"],0)
+                bar(9.5,4,10,1320)
+                self.assertEqual(a["status"],"TP")
+                self.assertEqual(a["exit_points"],9)
+
+    def test_aa3_post_be_same_bar_ambiguous(self):
+        from shadow_lab_v487 import AA_MODES
+        t=self._aa_fixture(wide=True)
+        a=t["research_aa"]["tracks"][AA_MODES[2]]
+        self.tick({"close":106,"low":101,"high":107},1260)
+        self.tick({"close":109,"low":99,"high":110},1320)
+        self.assertEqual(a["status"],"AMBIGUOUS")
+        self.assertIsNone(a["exit_points"])
+
+    def test_aa3_legacy_is_quarantined_without_changing_aa1_aa2(self):
+        from shadow_lab_v487 import AA_MODES,AA_LEGACY_VERSION
+        t=self._aa_fixture(wide=True)
+        aa=t["research_aa"]
+        aa["version"]=AA_LEGACY_VERSION
+        a=aa["tracks"][AA_MODES[2]]
+        a.update(stage=1,stop_points=0,status="OPEN")
+        self.tick({"close":110,"high":111,"low":101},1260)
+        self.assertEqual(a["observations"],0)
+        self.assertEqual(a["status"],"OPEN")
+        self.assertEqual(aa["tracks"][AA_MODES[1]]["stage"],2)
+        r=self.lab.report(self.day)["experiments_aa"]
+        self.assertEqual(r[AA_MODES[2]]["all"]["outcomes"],{"INVALID_LEGACY_AA3":1})
+        self.assertEqual(r[AA_MODES[2]]["all"]["resolved_count"],0)
+        self.assertEqual(r["common_matched"]["count"],0)
+
+    def test_aa_cohort_w_priority_u_and_t1_and_thesis(self):
+        from shadow_lab_v487 import O_MODE,Q_MODE,T1_MODE,AA_MODES
+        t=self._aa_fixture()
+        t["research_uv"]["U"]="PASS"
+        t["discipline_p"]={"status":"BLOCK","context":{"thesis":"SELL"}}
+        h=self._tuv_history(1200,[100]*12)
+        for mode in (Q_MODE,O_MODE,T1_MODE):
+            row=dict(sig(t=1200,day=self.day),mode=mode,research_setup={"session":"PRE_NY"})
+            self.lab._discover([row],self.day,1200,h,None)
+        self.tick({"close":95,"high":99,"low":94},1260)
+        r=self.lab.report(self.day)["experiments_aa"]
+        self.assertEqual(r["cohorts"]["W_PRE_NY"]["count"],1)
+        self.assertIn(O_MODE,r["cohorts"]["W_PRE_NY"]["keys"][0])
+        self.assertEqual(r["cohorts"]["U"]["count"],1)
+        self.assertEqual(r["cohorts"]["T1"]["count"],1)
+        self.assertEqual(r["thesis_diagnostic"]["groups"]["OPPOSITE"]["count"],1)
+        for name in ("W_PRE_NY","U","T1"):
+            self.assertEqual(r["cohorts"][name][AA_MODES[2]]["matched"]["nominal_net_points_ex_costs"],-4)
+        self.assertEqual(r["dedup_count"],1)
+        self.assertEqual(r["common_without_AA3"]["count"],1)
+
+
 if __name__ == "__main__":
     unittest.main()
