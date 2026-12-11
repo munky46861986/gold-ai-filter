@@ -14,7 +14,8 @@ from datetime import datetime
 from zoneinfo import ZoneInfo
 
 SCENARIOS = ("TP3", "TP6_BE3", "TP9_BE3")
-AA_VERSION = "AA_1"
+AA_VERSION = "AA_2"
+AA_LEGACY_VERSION = "AA_1"
 AA_MODES = ("AA1_STRUCTURAL_TRAIL","AA2_PROGRESSIVE_PARTIAL","AA3_VOLATILITY_BE")
 FINAL = {"TP", "SL", "BE", "AMBIGUOUS", "EXPIRED"}
 VERSION = "48.7-LAB-ONLY"
@@ -1441,7 +1442,7 @@ class ShadowLabV487:
         """Independent forward exit hypotheses. Ratchets become active next minute.
         Missing observations and ambiguous stop/target order are not wins or losses."""
         aa=trade.get("research_aa",{})
-        if aa.get("version")!=AA_VERSION:
+        if aa.get("version") not in (AA_VERSION,AA_LEGACY_VERSION):
             return False
         minute=int(stamp//60)
         sign=_sign(trade["direction"])
@@ -1451,6 +1452,9 @@ class ShadowLabV487:
         c=round(sign*(close-entry),6)
         changed=False
         for mode,track in aa.get("tracks",{}).items():
+            # Preserve the old AA3 audit record; never resume a broken track.
+            if mode==AA_MODES[2] and aa.get("version")!=AA_VERSION:
+                continue
             if track["status"]!="OPEN" or minute<=track["last_minute"]:
                 continue
             changed=True
@@ -1466,7 +1470,8 @@ class ShadowLabV487:
             stage=track["stage"]
             targets=(3,9,21) if mode==AA_MODES[1] else (9,) if mode==AA_MODES[2] else ()
             weights=(.5,.25,.25)
-            hit=stage<len(targets) and fav>=targets[stage]
+            # AA3 stage is the BE flag, NOT a target index. TP9 remains live.
+            hit=(fav>=9 if mode==AA_MODES[2] else stage<len(targets) and fav>=targets[stage])
             if worst<=stop and hit:
                 track["status"]="AMBIGUOUS"
                 continue
@@ -1519,7 +1524,10 @@ class ShadowLabV487:
             unique.setdefault((t["symbol"],round(t["time"]),t["direction"],round(t["entry"],3)),t)
         cohort=list(unique.values())
         def track(t,mode):
-            return t.get("research_aa",{}).get("tracks",{}).get(mode,{"status":"UNKNOWN_ENTRY_CONTEXT","exit_points":None})
+            aa=t.get("research_aa",{})
+            if mode==AA_MODES[2] and aa.get("version")==AA_LEGACY_VERSION:
+                return {"status":"INVALID_LEGACY_AA3","exit_points":None}
+            return aa.get("tracks",{}).get(mode,{"status":"UNKNOWN_ENTRY_CONTEXT","exit_points":None})
         def stats(rows,mode):
             tracks=[track(t,mode) for t in rows]
             known=[x["exit_points"] for x in tracks if x["exit_points"] is not None]
@@ -1545,6 +1553,53 @@ class ShadowLabV487:
                                **{m:stats(common,m) for m in AA_MODES},
                                **{m:self._experiment_stats(common,m) for m in SCENARIOS},
                                "J_BAR":self._jbar_stats(common)}
+        # Reproduce each generator/filter's own dedup rule, independently of
+        # the global cohort; do not promote a duplicate based on its exits.
+        o=[t for t in all_trades if t["mode"]==O_MODE
+           and t.get("research_nop",{}).get("setup",{}).get("session")=="PRE_NY"]
+        q=[t for t in all_trades if t["mode"]==Q_MODE
+           and t.get("research_q",{}).get("session")=="PRE_NY"]
+        w=[g[0] for g in self._wx_unique(o+q,{O_MODE:0,Q_MODE:1}).values()]
+        base={}
+        for t in sorted(all_trades,key=lambda x:(priority.get(x["mode"],99),x["time"],x["key"])):
+            if t["mode"] not in (G_MODE,*EXTRA_MODES):
+                base.setdefault((t["symbol"],round(t["time"]),t["direction"],round(t["entry"],3)),t)
+        u=[t for t in base.values() if t.get("research_uv",{}).get("U")=="PASS"]
+        t1=[t for t in all_trades if t["mode"]==T1_MODE]
+        def compare(rows):
+            result={"count":len(rows),"TP3":self._experiment_stats(rows),
+                    "TP6_BE3":self._experiment_stats(rows,"TP6_BE3"),
+                    "TP9_BE3":self._experiment_stats(rows,"TP9_BE3"),
+                    "J_BAR":self._jbar_stats(rows)}
+            for mode in AA_MODES:
+                matched=[t for t in rows if track(t,mode)["exit_points"] is not None
+                         and t["tracks"]["TP3"]["exit_points"] is not None]
+                result[mode]={"all":stats(rows,mode),"matched":stats(matched,mode),
+                              "matched_TP3":self._experiment_stats(matched)}
+            common=[t for t in rows if all(track(t,m)["exit_points"] is not None for m in AA_MODES[:2])
+                    and all(t["tracks"][m]["exit_points"] is not None for m in SCENARIOS)
+                    and t.get("J_BAR",{}).get("exit_points") is not None]
+            result["common_without_AA3"]={"count":len(common),
+                **{m:stats(common,m) for m in AA_MODES[:2]},
+                **{m:self._experiment_stats(common,m) for m in SCENARIOS},
+                "J_BAR":self._jbar_stats(common)}
+            if include_trades:
+                result["keys"]=[t["key"] for t in rows]
+            return result
+        out["cohorts"]={"W_PRE_NY":compare(w),"T1":compare(t1),"U":compare(u)}
+        out["common_without_AA3"]=compare(cohort)["common_without_AA3"]
+        # Existing entry-time P context only. Missing/stale contexts are not aligned.
+        def thesis_group(t):
+            p=t.get("discipline_p",{})
+            context=p.get("context",{})
+            thesis=context.get("thesis")
+            if p.get("status")=="UNKNOWN" or thesis not in ("BUY","SELL"):
+                return "UNKNOWN"
+            return "ALIGNED" if thesis==t["direction"] else "OPPOSITE"
+        out["thesis_diagnostic"]={"note":"Baseline only; existing entry-time P context; no new entry filter.",
+            "groups":{k:compare([t for t in base.values() if thesis_group(t)==k])
+                      for k in ("ALIGNED","OPPOSITE","UNKNOWN")}}
+        out["legacy_AA3_policy"]="AA_1 records preserved for audit, excluded from all AA3 PnL and matched cohorts; AA_2 forward only."
         if include_trades:
             out["representative_keys"]=[t["key"] for t in cohort]
         return out
