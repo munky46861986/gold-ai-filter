@@ -809,5 +809,27 @@ class ShadowLabV487Tests(unittest.TestCase):
         self.assertEqual(r["common_without_AA3"]["count"],1)
 
 
+    def test_o_exit_cohort_separate_from_w_union(self):
+        from shadow_lab_v487 import O_MODE,Q_MODE,AA_MODES
+        stamp=1200
+        h=self._tuv_history(stamp,[100]*12)
+        for mode,entry,session in ((O_MODE,100,"PRE_NY"),(Q_MODE,100,"PRE_NY"),
+                                   (Q_MODE,101,"PRE_NY"),(Q_MODE,102,"NEWYORK")):
+            hh=self._tuv_history(stamp,[entry]*12)
+            row=dict(sig(t=stamp,day=self.day,entry=entry,sl=entry-4),mode=mode,
+                     research_setup={"session":session})
+            self.lab._discover([row],self.day,stamp,hh,None)
+        self.tick({"close":95,"high":99,"low":94},1260)
+        r=self.lab.report(self.day)
+        a=r["experiments_aa"]["cohorts"]
+        self.assertEqual(a["O_PRE_NY"]["count"],1)
+        self.assertEqual(a["W_PRE_NY"]["count"],2)
+        self.assertEqual(a["O_PRE_NY"][AA_MODES[2]]["matched"]["nominal_net_points_ex_costs"],-4)
+        self.assertEqual(a["W_PRE_NY"][AA_MODES[2]]["matched"]["nominal_net_points_ex_costs"],-8)
+        self.assertIn(a["O_PRE_NY"]["keys"][0],a["W_PRE_NY"]["keys"])
+        self.assertEqual(r["experiments_wx"]["W_PRE_NY_OQ"]["dedup_count"],2)
+        self.assertEqual(r["scenarios"]["TP3"]["count"],0)
+
+
 if __name__ == "__main__":
     unittest.main()
