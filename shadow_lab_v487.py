@@ -1586,7 +1586,10 @@ class ShadowLabV487:
             if include_trades:
                 result["keys"]=[t["key"] for t in rows]
             return result
-        out["cohorts"]={"W_PRE_NY":compare(w),"T1":compare(t1),"U":compare(u)}
+        # O is the original generator cohort, not an additional strategy.
+        out["cohorts"]={"W_PRE_NY":compare(w),"O_PRE_NY":compare(o),
+                        "T1":compare(t1),"U":compare(u)}
+        out["cohort_overlap_note"]="O and W overlap; never add their net results. O uses original PRE_NY generator entries; W retains minute dedup with O priority."
         out["common_without_AA3"]=compare(cohort)["common_without_AA3"]
         # Existing entry-time P context only. Missing/stale contexts are not aligned.
         def thesis_group(t):
