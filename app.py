@@ -23248,6 +23248,11 @@ if V487_LAB_ENABLED:
         print(f"[v48.7] LAB disabled after import error: {type(v487_import_exc).__name__}: {v487_import_exc}", flush=True)
 
 
+# W DEMO: dedicated bridge; does not consume legacy MT4 commands.
+from w_demo_bridge import register as register_w_demo
+register_w_demo(app, globals())
+
+
 @app.route("/shadow/research/storage_status")
 def shadow_research_storage_status():
     """Read-only PostgreSQL snapshot health; no trading inputs or credentials."""
