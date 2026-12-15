@@ -16,7 +16,7 @@ TTL = 75
 def wire(line, status=200):
     return Response(line, status=status, mimetype="text/plain")
 
-def candidate(rows, now):
+def representatives(rows):
     """Same receipt-minute O-before-Q dedup policy as W research.
     Select only fresh, still-open TP9_BE3 candidates. No outcome-based selection.
     """
@@ -45,18 +45,26 @@ def candidate(rows, now):
     for mode, stamp, entry, sl, side, key, t in sorted(eligible, key=lambda x: (0 if x[0]==O else 1, x[1], x[5])):
         group = (t["day"], t["symbol"], int(stamp//60), side, round(entry,3))
         groups.setdefault(group, (stamp, entry, sl, side, key, t))
-    # Prefer newest signal without consulting profit. Closed/ambiguous signals
-    # are not actionable; never substitute a different member of the group.
-    for group, row in sorted(groups.items(), key=lambda x: x[1][0], reverse=True):
+    return groups
+
+def candidates(rows, now):
+    """Offer every fresh open W representative, in chronological order."""
+    out = []
+    for group, row in sorted(representatives(rows).items(), key=lambda x: x[1][0]):
         stamp, entry, sl, side, key, t = row
         if not 0 <= now-stamp <= TTL:
             continue
-        if t.get("tracks", {}).get("TP9_BE3", {}).get("status") != "OPEN":
+        track = t.get("tracks", {}).get("TP9_BE3", {})
+        if track.get("status") != "OPEN":
             continue
-        # Stable group id survives O/Q overlap and process restart.
         sid = hashlib.sha256(repr(group).encode()).hexdigest()[:20]
-        return dict(id=sid, entry=entry, sl=sl, side=side)
-    return None
+        out.append(dict(id=sid, entry=entry, sl=sl, side=side,
+                        tp=entry+(9 if side=="BUY" else -9), be=int(bool(track.get("be_active")))))
+    return out
+
+def candidate(rows, now):
+    rows = candidates(rows, now)
+    return rows[-1] if rows else None
 
 def register(app, ns):
     def auth():
@@ -96,14 +104,31 @@ def register(app, ns):
         # Do not route legacy commands; this endpoint is dedicated to W.
         # No database connection for routine WAIT polls.
         rows = list(lab.state.get("trades", {}).values())
-        s = candidate(rows, time.time())
-        if s is None:
+        signals = candidates(rows, time.time())
+        if not signals:
             return wire("WAIT;reason=NO_FRESH_W")
         try:
             _ensure_audit(store)
         except Exception:
             return wire("LOCK;reason=W_AUDIT_UNAVAILABLE")
-        return wire("SIGNAL;id={id};side={side};entry={entry:.3f};sl={sl:.3f}".format(**s))
+        return wire("\n".join("SIGNAL;id={id};side={side};entry={entry:.3f};sl={sl:.3f};tp={tp:.3f};be={be}".format(**s) for s in signals))
+
+    @app.route("/w-demo/state", methods=["POST"])
+    def w_demo_state():
+        p, deny = auth()
+        if deny is not None:
+            return deny
+        lab = ns.get("V487_LAB")
+        if lab is None:
+            return wire("WAIT;reason=LAB_UNAVAILABLE")
+        sid = p.get("signal_id")
+        for group, row in representatives(list(lab.state.get("trades", {}).values())).items():
+            if hashlib.sha256(repr(group).encode()).hexdigest()[:20] != sid:
+                continue
+            stamp, entry, sl, side, key, t = row
+            tr = t.get("tracks", {}).get("TP9_BE3", {})
+            return wire("STATE;entry={:.3f};be={};status={}".format(entry,int(bool(tr.get("be_active"))),tr.get("status","UNKNOWN")))
+        return wire("WAIT;reason=SIGNAL_NOT_FOUND")
 
     @app.route("/w-demo/event", methods=["POST"])
     def w_demo_event():
