@@ -94,15 +94,15 @@ def register(app, ns):
         if not st.get("configured") or st.get("errors", 0):
             return wire("LOCK;reason=STORAGE_NOT_HEALTHY")
         # Do not route legacy commands; this endpoint is dedicated to W.
-        # Avoid serving a signal until the dedicated audit table is writable.
-        try:
-            _ensure_audit(store)
-        except Exception:
-            return wire("LOCK;reason=W_AUDIT_UNAVAILABLE")
+        # No database connection for routine WAIT polls.
         rows = list(lab.state.get("trades", {}).values())
         s = candidate(rows, time.time())
         if s is None:
             return wire("WAIT;reason=NO_FRESH_W")
+        try:
+            _ensure_audit(store)
+        except Exception:
+            return wire("LOCK;reason=W_AUDIT_UNAVAILABLE")
         return wire("SIGNAL;id={id};side={side};entry={entry:.3f};sl={sl:.3f}".format(**s))
 
     @app.route("/w-demo/event", methods=["POST"])
@@ -142,7 +142,13 @@ def register(app, ns):
         except Exception:
             return wire("DENY;reason=AUDIT_WRITE_FAILED",503)
 
+# Cache successful schema creation per worker; no query on idle polls.
+_audit_ready_until = 0.0
+
 def _ensure_audit(store):
+    global _audit_ready_until
+    if time.monotonic() < _audit_ready_until:
+        return
     import psycopg2
     if not getattr(store,"_dsn",""):
         raise RuntimeError("no DSN")
@@ -150,3 +156,4 @@ def _ensure_audit(store):
         with conn.cursor() as cur:
             cur.execute("SET LOCAL statement_timeout = '2500ms'")
             cur.execute("CREATE TABLE IF NOT EXISTS gold_w_demo_events (account text NOT NULL,ticket bigint NOT NULL,event text NOT NULL,payload jsonb NOT NULL,created_at timestamptz NOT NULL DEFAULT now(),PRIMARY KEY(account,ticket,event))")
+    _audit_ready_until = time.monotonic() + 60
