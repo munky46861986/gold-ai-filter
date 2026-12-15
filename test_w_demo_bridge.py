@@ -1,5 +1,5 @@
 import unittest
-from w_demo_bridge import candidate, O, Q
+from w_demo_bridge import candidate, candidates, O, Q
 
 def row(mode=O, stamp=120.0, status="OPEN", entry=3700.0, sl=3694.0, side="BUY", session="PRE_NY"):
     return {"day":"2026-12-15","symbol":"XAUUSD","time":stamp,"mode":mode,
@@ -23,6 +23,12 @@ class WSelectionTest(unittest.TestCase):
         self.assertIsNone(candidate([row(session="NEWYORK")],125))
         self.assertIsNone(candidate([row(sl=3701)],125))
         self.assertIsNone(candidate([row(stamp=126)],125))
+    def test_multiple_candidates_original_levels(self):
+        rows = [row(O,120,entry=3700,sl=3694),row(Q,121,entry=3701,sl=3695)]
+        result = candidates(rows,125)
+        self.assertEqual(len(result),2)
+        self.assertEqual([x["tp"] for x in result],[3709,3710])
+        self.assertEqual([x["sl"] for x in result],[3694,3695])
     def test_sell(self):
         self.assertEqual(candidate([row(side="SELL",sl=3706)],125)["side"],"SELL")
 
