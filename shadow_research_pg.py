@@ -53,6 +53,8 @@ class ResearchSnapshotStore:
         self._worker = None
         self._saved = 0
         self._errors = 0
+        self._fatal_error = False
+        self._failed_save_kinds = set()
         self._last_error = None
         self._last_saved = None
         self._restored = {}
@@ -64,12 +66,16 @@ class ResearchSnapshotStore:
             self._dsn, connect_timeout=self._timeout,
             application_name="GOLD_MASTER_SHADOW_LABS"
         )
-        conn.autocommit = False
-        with conn.cursor() as cur:
-            cur.execute("SET statement_timeout = '5000ms'")
-            cur.execute(DDL)
-        conn.commit()
-        return conn
+        try:
+            conn.autocommit = False
+            with conn.cursor() as cur:
+                cur.execute("SET statement_timeout = '5000ms'")
+                cur.execute(DDL)
+            conn.commit()
+            return conn
+        except Exception:
+            conn.close()
+            raise
 
     def restore(self, kind):
         """Attempt once during application startup; never change trading logic."""
@@ -114,15 +120,52 @@ class ResearchSnapshotStore:
         self._wake.set()
         return True
 
-    def _error(self, exc, phase):
+    def _error(self, exc, phase, failed_kinds=()):
         with self._lock:
             self._errors += 1
             self._last_error = phase + ":" + type(exc).__name__
+            if phase == "SAVE" and failed_kinds:
+                self._failed_save_kinds.update(failed_kinds)
+            else:
+                # Restore/serialization errors may mean research data was lost.
+                # Never auto-clear them merely because a later write succeeded.
+                self._fatal_error = True
         print("[SHADOW RESEARCH PG] " + phase + " " +
               type(exc).__name__, flush=True)
 
-    def _write_loop(self):
+    def _save_batch(self, batch):
+        """Use a fresh connection, and clear only failures actually committed."""
         conn = None
+        try:
+            # Connections can expire while the periodic writer is idle.
+            conn = self._connect()
+            with conn.cursor() as cur:
+                for kind, (payload, day) in batch.items():
+                    cur.execute(UPSERT, (kind, "LATEST", payload))
+                    cur.execute(UPSERT, (kind, day, payload))
+            conn.commit()
+            with self._lock:
+                self._saved += len(batch)
+                self._last_saved = datetime.now(timezone.utc).isoformat(
+                    timespec="seconds"
+                )
+                self._failed_save_kinds.difference_update(batch)
+            return True
+        except Exception as exc:
+            self._error(exc, "SAVE", batch)
+            with self._lock:
+                # Never overwrite a newer state that may have arrived meanwhile.
+                for kind, value in batch.items():
+                    self._pending.setdefault(kind, value)
+            return False
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+    def _write_loop(self):
         while True:
             self._wake.wait(timeout=60)
             self._wake.clear()
@@ -131,42 +174,23 @@ class ResearchSnapshotStore:
                 self._pending = {}
             if not batch:
                 continue
-            try:
-                if conn is None or conn.closed:
-                    conn = self._connect()
-                with conn.cursor() as cur:
-                    for kind, (payload, day) in batch.items():
-                        cur.execute(UPSERT, (kind, "LATEST", payload))
-                        cur.execute(UPSERT, (kind, day, payload))
-                conn.commit()
-                with self._lock:
-                    self._saved += len(batch)
-                    self._last_saved = datetime.now(timezone.utc).isoformat(
-                        timespec="seconds"
-                    )
-            except Exception as exc:
-                self._error(exc, "SAVE")
-                if conn is not None:
-                    try:
-                        conn.rollback()
-                        conn.close()
-                    except Exception:
-                        pass
-                conn = None
-                with self._lock:
-                    # Never overwrite a newer state that may have arrived meanwhile.
-                    for kind, value in batch.items():
-                        self._pending.setdefault(kind, value)
+            if not self._save_batch(batch):
                 # Retry promptly, without blocking webhooks.
                 self._wake.wait(timeout=10)
                 self._wake.set()
 
     def status(self):
         with self._lock:
+            writer_alive = bool(self._worker and self._worker.is_alive())
             return {
                 "configured": bool(self._dsn),
+                "entry_ready": bool(self._dsn and writer_alive and
+                                    self._saved > 0 and not self._fatal_error
+                                    and not self._failed_save_kinds),
+                "failed_save_kinds": sorted(self._failed_save_kinds),
+                "fatal_error": self._fatal_error,
                 "persistence": "POSTGRES" if self._dsn else "UNCONFIGURED",
-                "writer_alive": bool(self._worker and self._worker.is_alive()),
+                "writer_alive": writer_alive,
                 "pending_kinds": sorted(self._pending),
                 "saved_batches": self._saved,
                 "errors": self._errors,
@@ -174,7 +198,7 @@ class ResearchSnapshotStore:
                 "last_saved_utc": self._last_saved,
                 "restored_kinds": dict(self._restored),
                 "live_trading_changed": False,
-                "note": "In-process counters reset on restart. Period snapshots persist in PostgreSQL."
+                "note": "Historical errors remain counted. Entry readiness requires a successful durable save and no unresolved or fatal error. Counters reset on restart."
             }
 
 
