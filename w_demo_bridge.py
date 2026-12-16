@@ -99,7 +99,7 @@ def register(app, ns):
         # Require healthy persistent storage before offering any signal.
         store = ns["SHADOW_RESEARCH_STORE"]
         st = store.status()
-        if not st.get("configured") or st.get("errors", 0):
+        if not st.get("entry_ready", False):
             return wire("LOCK;reason=STORAGE_NOT_HEALTHY")
         # Do not route legacy commands; this endpoint is dedicated to W.
         # No database connection for routine WAIT polls.
