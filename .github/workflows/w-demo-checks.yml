@@ -1,0 +1,20 @@
+name: W DEMO bridge checks
+on:
+  pull_request:
+    paths:
+      - 'w_demo_bridge.py'
+      - 'test_w_demo_bridge.py'
+      - 'app.py'
+      - '.github/workflows/w-demo-checks.yml'
+  workflow_dispatch:
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install Flask
+      - run: python -m py_compile app.py w_demo_bridge.py
+      - run: python -m unittest -v test_w_demo_bridge
