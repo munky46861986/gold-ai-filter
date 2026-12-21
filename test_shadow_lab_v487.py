@@ -526,6 +526,90 @@ class ShadowLabV487Tests(unittest.TestCase):
         self.assertEqual(report["experiments_nop"]["O_PRE_NY_HUNTER"]["scenarios"]["TP3"]["count"],1)
         self.assertEqual(report["experiments_qrs"]["Q_MARKET_STRUCTURE"]["scenarios"]["TP3"]["count"],3)
 
+    def test_w_filtered_direction_status_and_post_target_structure(self):
+        from shadow_lab_v487 import O_MODE
+        base = dict(sig(t=1200,day=self.day,direction="SELL",entry=100,sl=104),
+                    mode=O_MODE,research_setup={"session":"PRE_NY"})
+        forecast = {"forecast_session":"EUROPE","day_key":self.day,"symbol":"XAUUSD",
+                    "live_status":"VALID","live_bias":"SELL","revision_count":0,
+                    "target2":95,"extension":90}
+
+        self.lab._discover([base],self.day,1200,[],forecast)
+        trade = self.lab.state["trades"][self.lab._source_key(base)]
+        trade["research_rs"]={"frames":{"H1":{"direction":"SELL"},
+                                         "M5":{"direction":"SELL"}}}
+        self.lab._w_filtered_observe(day=self.day,stamp=1200,session="PRE_NY",
+                                     forecast=forecast,bias="SELL")
+        self.assertEqual(trade["research_w_filtered"]["status"],"PASS")
+        self.assertEqual(trade["research_w_filtered"]["reason"],"FORECAST_ALIGNED")
+
+        opposite = dict(base,time=1210,direction="BUY",entry=101,sl=97)
+        self.lab._discover([opposite],self.day,1210,[],forecast)
+        t2 = self.lab.state["trades"][self.lab._source_key(opposite)]
+        t2["research_rs"]={"frames":{"H1":{"direction":"SELL"},
+                                      "M5":{"direction":"SELL"}}}
+        self.lab._w_filtered_observe(day=self.day,stamp=1210,session="PRE_NY",
+                                     forecast=forecast,bias="SELL")
+        self.assertEqual(t2["research_w_filtered"]["status"],"BLOCK")
+        self.assertEqual(t2["research_w_filtered"]["reason"],"FORECAST_DIRECTION_OPPOSITE")
+
+        weakening = dict(base,time=1220,entry=102,sl=106)
+        self.lab._discover([weakening],self.day,1220,[],forecast)
+        t3 = self.lab.state["trades"][self.lab._source_key(weakening)]
+        t3["research_rs"]={"frames":{"H1":{"direction":"SELL"},
+                                      "M5":{"direction":"SELL"}}}
+        self.lab._w_filtered_observe(
+            day=self.day,stamp=1220,session="PRE_NY",
+            forecast=dict(forecast,live_status="WEAKENING"),bias="SELL")
+        self.assertEqual(t3["research_w_filtered"]["status"],"BLOCK")
+        self.assertEqual(t3["research_w_filtered"]["reason"],"FORECAST_WEAKENING")
+
+        post = dict(base,time=1230,entry=94,sl=98)
+        self.lab._discover([post],self.day,1230,[],forecast)
+        t4 = self.lab.state["trades"][self.lab._source_key(post)]
+        t4["research_rs"]={"frames":{"H1":{"direction":"SELL"},
+                                      "M5":{"direction":"SELL"}}}
+        self.lab._w_filtered_observe(day=self.day,stamp=1230,session="PRE_NY",
+                                     forecast=forecast,bias="SELL")
+        self.assertEqual(t4["research_w_filtered"]["status"],"PASS")
+        self.assertEqual(t4["research_w_filtered"]["reason"],
+                         "POST_TARGET_STRUCTURE_CONFIRMED")
+
+        no_structure = dict(base,time=1240,entry=93,sl=97)
+        self.lab._discover([no_structure],self.day,1240,[],forecast)
+        t5 = self.lab.state["trades"][self.lab._source_key(no_structure)]
+        t5["research_rs"]={"frames":{"H1":{"direction":"SELL"},
+                                      "M5":{"direction":"RANGE"}}}
+        self.lab._w_filtered_observe(day=self.day,stamp=1240,session="PRE_NY",
+                                     forecast=forecast,bias="SELL")
+        self.assertEqual(t5["research_w_filtered"]["status"],"BLOCK")
+        self.assertEqual(t5["research_w_filtered"]["reason"],
+                         "POST_TARGET_REQUIRES_H1_M5_CONFIRMATION")
+
+    def test_w_filtered_report_is_forward_only_and_does_not_change_baseline(self):
+        from shadow_lab_v487 import O_MODE
+        forecast = {"forecast_session":"EUROPE","day_key":self.day,"symbol":"XAUUSD",
+                    "live_status":"VALID","live_bias":"SELL","revision_count":0,
+                    "target2":95,"extension":90}
+        old = dict(sig(t=1100,day=self.day,direction="SELL",entry=100,sl=104),
+                   mode=O_MODE,research_setup={"session":"PRE_NY"})
+        new = dict(sig(t=1200,day=self.day,direction="SELL",entry=99,sl=103),
+                   mode=O_MODE,research_setup={"session":"PRE_NY"})
+        self.lab._discover([old],self.day,1100,[],forecast)
+        self.lab._discover([new],self.day,1200,[],forecast)
+        nt = self.lab.state["trades"][self.lab._source_key(new)]
+        nt["research_rs"]={"frames":{"H1":{"direction":"SELL"},
+                                      "M5":{"direction":"SELL"}}}
+        self.lab._w_filtered_observe(day=self.day,stamp=1200,session="PRE_NY",
+                                     forecast=forecast,bias="SELL")
+        report = self.lab.report(self.day)
+        wf = report["experiments_wx"]["W_FILTERED"]
+        self.assertEqual(wf["baseline"]["TP3"]["count"],2)
+        self.assertEqual(wf["groups"]["PASS"]["TP3"]["count"],1)
+        self.assertEqual(wf["groups"]["UNKNOWN"]["TP3"]["count"],1)
+        self.assertEqual(report["experiments_wx"]["W_PRE_NY_OQ"]["dedup_count"],2)
+        self.assertEqual(report["scenarios"]["TP3"]["count"],0)
+
     def test_x_exact_timing_and_fail_closed(self):
         import copy
         trade=dict(sig(t=4000,day=self.day),mode="A_FORECAST_ANTICIPATORY")
