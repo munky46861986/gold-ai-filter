@@ -34,6 +34,7 @@ T2_MODE = "T2_STRUCTURAL_REVERSAL_LAB_ONLY"
 T_MODES = (T1_MODE, T2_MODE)
 TUV_VERSION = "TUV_1"
 WX_VERSION = "WX_1"
+WF_VERSION = "WF_1"
 X_MODES = ("A_FORECAST_ANTICIPATORY", "B_FORECAST_M1")
 Z1_MODE = "Z1_ZONE_REJECTION_LAB_ONLY"
 Z2_MODE = "Z2_ZONE_RETEST_LAB_ONLY"
@@ -1206,6 +1207,99 @@ class ShadowLabV487:
             selected.setdefault(key,[]).append(t)
         return selected
 
+    @staticmethod
+    def _w_filtered_entry(trade, forecast, bias, session):
+        """Prospective W research gate. Never changes the W DEMO bridge."""
+        unknown = {"version": WF_VERSION, "status": "UNKNOWN",
+                   "reason": "ENTRY_CONTEXT_UNAVAILABLE"}
+        if str(session or "").upper() != "PRE_NY" or not isinstance(forecast, dict):
+            return unknown
+        direction = str(trade.get("direction") or "").upper()
+        if direction not in ("BUY", "SELL"):
+            return unknown
+        map_session = str(forecast.get("forecast_session") or "EUROPE").upper().replace(" ", "").replace("_", "")
+        if map_session and map_session != "EUROPE":
+            return {"version": WF_VERSION, "status": "UNKNOWN",
+                    "reason": "FORECAST_SESSION_MISMATCH"}
+        if forecast.get("day_key") not in (None, trade.get("day")):
+            return {"version": WF_VERSION, "status": "UNKNOWN",
+                    "reason": "FORECAST_DAY_MISMATCH"}
+        if forecast.get("symbol") not in (None, trade.get("symbol")):
+            return {"version": WF_VERSION, "status": "UNKNOWN",
+                    "reason": "FORECAST_SYMBOL_MISMATCH"}
+
+        status = str(forecast.get("live_status") or "UNKNOWN").upper()
+        live_bias = str(bias or forecast.get("live_bias") or forecast.get("bias")
+                        or forecast.get("initial_bias") or "").upper()
+        context = {"forecast_status": status, "forecast_bias": live_bias,
+                   "target2_reached": False, "extension_reached": False,
+                   "H1": "UNKNOWN", "M5": "UNKNOWN"}
+
+        if status == "WEAKENING":
+            return {"version": WF_VERSION, "status": "BLOCK",
+                    "reason": "FORECAST_WEAKENING", "context": context}
+        if status in ("INVALIDATED", "REASSESSING", "ARCHIVED"):
+            return {"version": WF_VERSION, "status": "BLOCK",
+                    "reason": "FORECAST_STATUS_" + status, "context": context}
+        if status not in ("VALID", "REVISED") or live_bias not in ("BUY", "SELL"):
+            return {"version": WF_VERSION, "status": "UNKNOWN",
+                    "reason": "FORECAST_NOT_READY", "context": context}
+        if live_bias != direction:
+            return {"version": WF_VERSION, "status": "BLOCK",
+                    "reason": "FORECAST_DIRECTION_OPPOSITE", "context": context}
+
+        rev = int(_float(forecast.get("revision_count"), 0) or 0)
+        t2 = _float(forecast.get("live_target2") if rev > 0 else forecast.get("target2"))
+        ext = _float(forecast.get("live_extension") if rev > 0 else forecast.get("extension"))
+        entry = _float(trade.get("entry"))
+        sign = _sign(direction)
+        t2_flag = bool(forecast.get(f"live_t2_notified_{rev}")) if rev > 0 else bool(forecast.get("target2_notified"))
+        ext_flag = bool(forecast.get(f"live_ext_notified_{rev}")) if rev > 0 else bool(forecast.get("extension_notified"))
+        t2_hit = bool(t2_flag or (entry is not None and t2 is not None and sign*(entry-t2) >= 0))
+        ext_hit = bool(ext_flag or (entry is not None and ext is not None and sign*(entry-ext) >= 0))
+        context["target2_reached"] = t2_hit
+        context["extension_reached"] = ext_hit
+
+        if t2_hit or ext_hit:
+            frames = trade.get("research_rs", {}).get("frames", {})
+            h1 = str(frames.get("H1", {}).get("direction") or "UNKNOWN").upper()
+            m5 = str(frames.get("M5", {}).get("direction") or "UNKNOWN").upper()
+            context["H1"], context["M5"] = h1, m5
+            if h1 != direction or m5 != direction:
+                return {"version": WF_VERSION, "status": "BLOCK",
+                        "reason": "POST_TARGET_REQUIRES_H1_M5_CONFIRMATION",
+                        "context": context}
+            return {"version": WF_VERSION, "status": "PASS",
+                    "reason": "POST_TARGET_STRUCTURE_CONFIRMED", "context": context}
+
+        return {"version": WF_VERSION, "status": "PASS",
+                "reason": "FORECAST_ALIGNED", "context": context}
+
+    def _w_filtered_observe(self, *, day, stamp, session, forecast, bias):
+        """Classify only newly observed W O/Q entries; old rows stay UNKNOWN."""
+        if str(session or "").upper() != "PRE_NY":
+            return
+        changed = False
+        for trade in self.state.get("trades", {}).values():
+            if (trade.get("day") != day or trade.get("mode") not in (O_MODE, Q_MODE)
+                    or "research_w_filtered" in trade):
+                continue
+            t = _float(trade.get("time"))
+            if t is None or not 0 <= stamp-t <= 5:
+                continue
+            if trade.get("mode") == O_MODE:
+                source_session = str(trade.get("research_nop", {}).get("setup", {}).get("session") or "").upper()
+            else:
+                source_session = str(trade.get("research_q", {}).get("session") or "").upper()
+            if source_session != "PRE_NY":
+                continue
+            trade["research_w_filtered"] = self._w_filtered_entry(
+                trade, forecast, bias, session
+            )
+            changed = True
+        if changed:
+            self._mark()
+
     def _wx_report(self, day, all_trades, include_trades):
         def stats(rows):
             return {k:self._experiment_stats(rows,k) for k in SCENARIOS}
@@ -1229,6 +1323,27 @@ class ShadowLabV487:
         if include_trades:
             w["representatives"]=[{"key":g[0]["key"],"members":[t["key"] for t in g]}
                                   for g in groups.values()]
+        def wf_status(t):
+            return t.get("research_w_filtered", {}).get("status", "UNKNOWN")
+        wf_pass = [t for t in union if wf_status(t) == "PASS"]
+        wf = {
+            "version": WF_VERSION,
+            "baseline": stats(union),
+            "groups": {k:stats([t for t in union if wf_status(t)==k])
+                       for k in ("PASS","BLOCK","UNKNOWN")},
+            "selected": stats(wf_pass),
+            "forward_only": True,
+            "unknown_policy": "Unknown is not PASS; pre-deploy W entries are not retroactively classified.",
+            "rule": "PRE_NY W only: active Europe Forecast VALID/REVISED and same direction; block WEAKENING/opposite. After Target2/extension require H1+M5 alignment.",
+            "execution": "SHADOW_ONLY_NO_BROKER_ORDERS"
+        }
+        if include_trades:
+            wf["decisions"] = [
+                {"key":t["key"], **t.get("research_w_filtered",
+                                         {"version":WF_VERSION,"status":"UNKNOWN",
+                                          "reason":"LEGACY_OR_UNCLASSIFIED"})}
+                for t in union
+            ]
         candidates=[t for t in all_trades if t["mode"] in X_MODES]
         unique=self._wx_unique(candidates,{X_MODES[0]:0,X_MODES[1]:1})
         cohort=[g[0] for g in unique.values()]
@@ -1242,8 +1357,8 @@ class ShadowLabV487:
         if include_trades:
             x["decisions"]=[{"key":t["key"],**t.get("research_x",{"status":"UNKNOWN"})} for t in cohort]
         return {"version":WX_VERSION,"execution":"SHADOW_ONLY","W_PRE_NY_OQ":w,
-                "X_FORECAST_CHURN":x,
-                "note":"W is a read-only union of O/Q; X classifies existing A/B entries prospectively. No extra entries or change to existing methods. Nominal levels before costs; not portfolio PnL."}
+                "W_FILTERED":wf,"X_FORECAST_CHURN":x,
+                "note":"W is a read-only union of O/Q; W_FILTERED and X are prospective research classifiers only. No extra entries, no broker orders and no change to W DEMO selection. Nominal levels before costs; not portfolio PnL."}
 
     @staticmethod
     def _z_zones(rows, minute):
@@ -1849,6 +1964,8 @@ class ShadowLabV487:
                               forecast=forecast,bias=bias,m1=m1,history=history)
             self._qrs_observe(data=data,day=day,stamp=stamp,session=session,
                               forecast=forecast,bias=bias,m1=m1,history=history,discipline=discipline)
+            self._w_filtered_observe(day=day, stamp=stamp, session=session,
+                                     forecast=forecast, bias=bias)
             self._t_observe(data=data,day=day,stamp=stamp,session=session,
                             forecast=forecast,m1=m1,history=history)
             self._z_observe(data=data,day=day,stamp=stamp,session=session,
