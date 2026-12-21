@@ -23440,9 +23440,15 @@ def webhook():
                 _v487_session = str((daily_thesis_ctx or {}).get("session") or "").upper()
                 _v487_forecast = None
                 _v487_bias = ""
-                if _v487_session in ("EUROPE", "NEWYORK"):
+                # Research-only: during PRE_NY, keep using the still-active
+                # Europe Forecast as directional context for W filtering.
+                # This does not alter Forecast Campaign or the W DEMO bridge.
+                _v487_forecast_session = (
+                    "EUROPE" if _v487_session == "PRE_NY" else _v487_session
+                )
+                if _v487_forecast_session in ("EUROPE", "NEWYORK"):
                     _v487_forecast, _, _ = _forecast_for_active_session(
-                        _v487_symbol, _v487_session
+                        _v487_symbol, _v487_forecast_session
                     )
                     if isinstance(_v487_forecast, dict):
                         _v487_bias = str(_forecast_live_bias(_v487_forecast) or "").upper()
