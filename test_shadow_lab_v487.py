@@ -598,8 +598,9 @@ class ShadowLabV487Tests(unittest.TestCase):
         self.lab._discover([old],self.day,1100,[],forecast)
         self.lab._discover([new],self.day,1200,[],forecast)
         nt = self.lab.state["trades"][self.lab._source_key(new)]
-        nt["research_rs"]={"frames":{"H1":{"direction":"SELL"},
-                                      "M5":{"direction":"SELL"}}}
+        nt["research_rs"]={"R":"MIXED","R_LOCAL":"MIXED",
+                              "frames":{"H1":{"direction":"SELL"},
+                                        "M5":{"direction":"SELL"}}}
         self.lab._w_filtered_observe(day=self.day,stamp=1200,session="PRE_NY",
                                      forecast=forecast,bias="SELL")
         report = self.lab.report(self.day)
