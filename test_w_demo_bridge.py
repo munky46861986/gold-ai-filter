@@ -34,6 +34,13 @@ class WSelectionTest(unittest.TestCase):
         self.assertEqual([x["sl"] for x in result],[3694,3695])
     def test_sell(self):
         self.assertEqual(candidate([row(side="SELL",sl=3706)],125)["side"],"SELL")
+    def test_shadow_w_filtered_field_never_changes_demo_selection(self):
+        r=row()
+        baseline=candidate([r],125)
+        r["research_w_filtered"]={"version":"WF_1","status":"BLOCK",
+                                  "reason":"FORECAST_DIRECTION_OPPOSITE"}
+        self.assertEqual(candidate([r],125),baseline)
+
 
 class WStorageGateTest(unittest.TestCase):
     def setUp(self):
