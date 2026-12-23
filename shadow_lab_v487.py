@@ -35,6 +35,7 @@ T_MODES = (T1_MODE, T2_MODE)
 TUV_VERSION = "TUV_1"
 WX_VERSION = "WX_1"
 WF_VERSION = "WF_1"
+WF2_VERSION = "WF_2"
 X_MODES = ("A_FORECAST_ANTICIPATORY", "B_FORECAST_M1")
 Z1_MODE = "Z1_ZONE_REJECTION_LAB_ONLY"
 Z2_MODE = "Z2_ZONE_RETEST_LAB_ONLY"
@@ -1275,14 +1276,43 @@ class ShadowLabV487:
         return {"version": WF_VERSION, "status": "PASS",
                 "reason": "FORECAST_ALIGNED", "context": context}
 
+    @staticmethod
+    def _w_filtered_v2_entry(trade, forecast, bias, session):
+        """WF2 = WF1 plus causal M15 alignment. Research-only."""
+        base = ShadowLabV487._w_filtered_entry(trade, forecast, bias, session)
+        result = dict(base)
+        result["version"] = WF2_VERSION
+        result["v1_status"] = base.get("status", "UNKNOWN")
+        result["v1_reason"] = base.get("reason", "UNKNOWN")
+        if base.get("status") != "PASS":
+            return result
+
+        direction = str(trade.get("direction") or "").upper()
+        frames = trade.get("research_rs", {}).get("frames", {})
+        m15 = str(frames.get("M15", {}).get("direction") or "UNKNOWN").upper()
+        context = dict(base.get("context") or {})
+        context["M15"] = m15
+        result["context"] = context
+
+        if m15 not in ("BUY", "SELL", "RANGE"):
+            result["status"] = "UNKNOWN"
+            result["reason"] = "M15_CONTEXT_UNAVAILABLE"
+            return result
+        if m15 != direction:
+            result["status"] = "BLOCK"
+            result["reason"] = "M15_NOT_ALIGNED"
+            return result
+        result["status"] = "PASS"
+        result["reason"] = "FORECAST_AND_M15_ALIGNED"
+        return result
+
     def _w_filtered_observe(self, *, day, stamp, session, forecast, bias):
         """Classify only newly observed W O/Q entries; old rows stay UNKNOWN."""
         if str(session or "").upper() != "PRE_NY":
             return
         changed = False
         for trade in self.state.get("trades", {}).values():
-            if (trade.get("day") != day or trade.get("mode") not in (O_MODE, Q_MODE)
-                    or "research_w_filtered" in trade):
+            if trade.get("day") != day or trade.get("mode") not in (O_MODE, Q_MODE):
                 continue
             t = _float(trade.get("time"))
             if t is None or not 0 <= stamp-t <= 5:
@@ -1293,10 +1323,16 @@ class ShadowLabV487:
                 source_session = str(trade.get("research_q", {}).get("session") or "").upper()
             if source_session != "PRE_NY":
                 continue
-            trade["research_w_filtered"] = self._w_filtered_entry(
-                trade, forecast, bias, session
-            )
-            changed = True
+            if "research_w_filtered" not in trade:
+                trade["research_w_filtered"] = self._w_filtered_entry(
+                    trade, forecast, bias, session
+                )
+                changed = True
+            if "research_w_filtered_v2" not in trade:
+                trade["research_w_filtered_v2"] = self._w_filtered_v2_entry(
+                    trade, forecast, bias, session
+                )
+                changed = True
         if changed:
             self._mark()
 
@@ -1344,6 +1380,28 @@ class ShadowLabV487:
                                           "reason":"LEGACY_OR_UNCLASSIFIED"})}
                 for t in union
             ]
+
+        def wf2_status(t):
+            return t.get("research_w_filtered_v2", {}).get("status", "UNKNOWN")
+        wf2_pass = [t for t in union if wf2_status(t) == "PASS"]
+        wf2 = {
+            "version": WF2_VERSION,
+            "baseline": stats(union),
+            "groups": {k:stats([t for t in union if wf2_status(t)==k])
+                       for k in ("PASS","BLOCK","UNKNOWN")},
+            "selected": stats(wf2_pass),
+            "forward_only": True,
+            "unknown_policy": "Unknown is not PASS; entries before WF2 deploy are never retroactively classified.",
+            "rule": "WF1 rules plus PRE_NY M15 must match W direction. M15 RANGE/opposite blocks; missing M15 stays UNKNOWN.",
+            "execution": "SHADOW_ONLY_NO_BROKER_ORDERS"
+        }
+        if include_trades:
+            wf2["decisions"] = [
+                {"key":t["key"], **t.get("research_w_filtered_v2",
+                                         {"version":WF2_VERSION,"status":"UNKNOWN",
+                                          "reason":"LEGACY_OR_UNCLASSIFIED"})}
+                for t in union
+            ]
         candidates=[t for t in all_trades if t["mode"] in X_MODES]
         unique=self._wx_unique(candidates,{X_MODES[0]:0,X_MODES[1]:1})
         cohort=[g[0] for g in unique.values()]
@@ -1357,8 +1415,8 @@ class ShadowLabV487:
         if include_trades:
             x["decisions"]=[{"key":t["key"],**t.get("research_x",{"status":"UNKNOWN"})} for t in cohort]
         return {"version":WX_VERSION,"execution":"SHADOW_ONLY","W_PRE_NY_OQ":w,
-                "W_FILTERED":wf,"X_FORECAST_CHURN":x,
-                "note":"W is a read-only union of O/Q; W_FILTERED and X are prospective research classifiers only. No extra entries, no broker orders and no change to W DEMO selection. Nominal levels before costs; not portfolio PnL."}
+                "W_FILTERED":wf,"W_FILTERED_V2":wf2,"X_FORECAST_CHURN":x,
+                "note":"W is a read-only union of O/Q; W_FILTERED V1, W_FILTERED_V2 and X are prospective research classifiers only. No extra entries, no broker orders and no change to W DEMO selection. Nominal levels before costs; not portfolio PnL."}
 
     @staticmethod
     def _z_zones(rows, minute):
