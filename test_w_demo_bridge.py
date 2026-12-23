@@ -39,6 +39,8 @@ class WSelectionTest(unittest.TestCase):
         baseline=candidate([r],125)
         r["research_w_filtered"]={"version":"WF_1","status":"BLOCK",
                                   "reason":"FORECAST_DIRECTION_OPPOSITE"}
+        r["research_w_filtered_v2"]={"version":"WF_2","status":"BLOCK",
+                                     "reason":"M15_NOT_ALIGNED"}
         self.assertEqual(candidate([r],125),baseline)
 
 
