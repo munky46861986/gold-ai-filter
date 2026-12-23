@@ -586,6 +586,65 @@ class ShadowLabV487Tests(unittest.TestCase):
         self.assertEqual(t5["research_w_filtered"]["reason"],
                          "POST_TARGET_REQUIRES_H1_M5_CONFIRMATION")
 
+    def test_w_filtered_v2_requires_m15_alignment(self):
+        from shadow_lab_v487 import O_MODE
+        forecast = {"forecast_session":"EUROPE","day_key":self.day,"symbol":"XAUUSD",
+                    "live_status":"REVISED","live_bias":"BUY","revision_count":1,
+                    "live_target2":110,"live_extension":120}
+        base = dict(sig(t=1300,day=self.day,direction="BUY",entry=100,sl=96),
+                    mode=O_MODE,research_setup={"session":"PRE_NY"})
+
+        # V1 passes on Forecast alignment, V2 passes only with aligned M15.
+        self.lab._discover([base],self.day,1300,[],forecast)
+        t1=self.lab.state["trades"][self.lab._source_key(base)]
+        t1["research_rs"]={"frames":{"H1":{"direction":"BUY"},
+                                      "M15":{"direction":"BUY"},
+                                      "M5":{"direction":"RANGE"}}}
+        self.lab._w_filtered_observe(day=self.day,stamp=1300,session="PRE_NY",
+                                     forecast=forecast,bias="BUY")
+        self.assertEqual(t1["research_w_filtered"]["status"],"PASS")
+        self.assertEqual(t1["research_w_filtered_v2"]["status"],"PASS")
+        self.assertEqual(t1["research_w_filtered_v2"]["reason"],
+                         "FORECAST_AND_M15_ALIGNED")
+
+        for idx,m15 in enumerate(("RANGE","SELL"),start=1):
+            row=dict(base,time=1300+10*idx,entry=100+idx)
+            self.lab._discover([row],self.day,row["time"],[],forecast)
+            tx=self.lab.state["trades"][self.lab._source_key(row)]
+            tx["research_rs"]={"frames":{"H1":{"direction":"BUY"},
+                                          "M15":{"direction":m15},
+                                          "M5":{"direction":"BUY"}}}
+            self.lab._w_filtered_observe(day=self.day,stamp=row["time"],session="PRE_NY",
+                                         forecast=forecast,bias="BUY")
+            self.assertEqual(tx["research_w_filtered"]["status"],"PASS")
+            self.assertEqual(tx["research_w_filtered_v2"]["status"],"BLOCK")
+            self.assertEqual(tx["research_w_filtered_v2"]["reason"],"M15_NOT_ALIGNED")
+
+        missing=dict(base,time=1340,entry=104)
+        self.lab._discover([missing],self.day,1340,[],forecast)
+        tm=self.lab.state["trades"][self.lab._source_key(missing)]
+        tm["research_rs"]={"frames":{"H1":{"direction":"BUY"},
+                                      "M5":{"direction":"BUY"}}}
+        self.lab._w_filtered_observe(day=self.day,stamp=1340,session="PRE_NY",
+                                     forecast=forecast,bias="BUY")
+        self.assertEqual(tm["research_w_filtered_v2"]["status"],"UNKNOWN")
+        self.assertEqual(tm["research_w_filtered_v2"]["reason"],
+                         "M15_CONTEXT_UNAVAILABLE")
+
+        # A V1 block remains blocked in V2 regardless of M15.
+        opposite=dict(base,time=1350,entry=105,direction="SELL",sl=109)
+        self.lab._discover([opposite],self.day,1350,[],forecast)
+        to=self.lab.state["trades"][self.lab._source_key(opposite)]
+        to["research_rs"]={"frames":{"H1":{"direction":"SELL"},
+                                      "M15":{"direction":"SELL"},
+                                      "M5":{"direction":"SELL"}}}
+        self.lab._w_filtered_observe(day=self.day,stamp=1350,session="PRE_NY",
+                                     forecast=forecast,bias="BUY")
+        self.assertEqual(to["research_w_filtered"]["status"],"BLOCK")
+        self.assertEqual(to["research_w_filtered_v2"]["status"],"BLOCK")
+        self.assertEqual(to["research_w_filtered_v2"]["v1_reason"],
+                         "FORECAST_DIRECTION_OPPOSITE")
+
     def test_w_filtered_report_is_forward_only_and_does_not_change_baseline(self):
         from shadow_lab_v487 import O_MODE
         forecast = {"forecast_session":"EUROPE","day_key":self.day,"symbol":"XAUUSD",
@@ -600,14 +659,19 @@ class ShadowLabV487Tests(unittest.TestCase):
         nt = self.lab.state["trades"][self.lab._source_key(new)]
         nt["research_rs"]={"R":"MIXED","R_LOCAL":"MIXED",
                               "frames":{"H1":{"direction":"SELL"},
+                                        "M15":{"direction":"SELL"},
                                         "M5":{"direction":"SELL"}}}
         self.lab._w_filtered_observe(day=self.day,stamp=1200,session="PRE_NY",
                                      forecast=forecast,bias="SELL")
         report = self.lab.report(self.day)
         wf = report["experiments_wx"]["W_FILTERED"]
+        wf2 = report["experiments_wx"]["W_FILTERED_V2"]
         self.assertEqual(wf["baseline"]["TP3"]["count"],2)
         self.assertEqual(wf["groups"]["PASS"]["TP3"]["count"],1)
         self.assertEqual(wf["groups"]["UNKNOWN"]["TP3"]["count"],1)
+        self.assertEqual(wf2["baseline"]["TP3"]["count"],2)
+        self.assertEqual(wf2["groups"]["PASS"]["TP3"]["count"],1)
+        self.assertEqual(wf2["groups"]["UNKNOWN"]["TP3"]["count"],1)
         self.assertEqual(report["experiments_wx"]["W_PRE_NY_OQ"]["dedup_count"],2)
         self.assertEqual(report["scenarios"]["TP3"]["count"],0)
 
