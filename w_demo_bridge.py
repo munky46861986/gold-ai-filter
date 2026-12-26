@@ -1,4 +1,4 @@
-"""Isolated W PRE_NY demo bridge. No broker orders are queued by the server.
+"""Dedicated Z1/Range TP30 demo bridge with legacy W state/audit support. No broker orders are queued by the server.
 Uses the existing token, account gate and reconciled broker risk guard.
 No changes to shadow research, Forecast or legacy order routes.
 """
@@ -66,6 +66,69 @@ def candidate(rows, now):
     rows = candidates(rows, now)
     return rows[-1] if rows else None
 
+
+# ZR switch: existing W wire endpoints retained for the installed terminal.
+ZR_VERSION = "ZR_DEMO_1_11"
+Z1 = "Z1_ZONE_REJECTION_LAB_ONLY"
+RANGE = "RANGE_M1_SCOUT"
+
+def _zr_id(group):
+    return hashlib.sha256(repr(("ZR_TP30_V1", *group)).encode()).hexdigest()[:20]
+
+def zr_representatives(rows, base_rows):
+    """One deterministic representative per receipt minute, before outcomes.
+    Range session is taken from the original V48 record, never inferred later.
+    """
+    base_sessions = {}
+    for t in base_rows:
+        if t.get("mode") != RANGE:
+            continue
+        try:
+            k = "%s|%s|%s|%s|%.3f|%.3f" % (
+                t["day"], t["symbol"], t["mode"], t["direction"],
+                float(t["time"]), float(t["entry"]))
+            base_sessions[k] = t.get("session")
+        except (ValueError, KeyError, TypeError, AttributeError):
+            continue
+    eligible = []
+    for t in rows:
+        try:
+            mode = t["mode"]
+            if t.get("symbol") != "XAUUSD" or mode not in (Z1, RANGE):
+                continue
+            session = (t.get("research_z", {}).get("session") if mode == Z1
+                       else base_sessions.get(t["key"]))
+            if session not in ("EUROPE", "NEWYORK"):
+                continue
+            stamp, entry, sl = map(float, (t["time"], t["entry"], t["sl"]))
+            if not all(map(math.isfinite, (stamp, entry, sl))) or stamp <= 0 or entry <= 0 or sl <= 0:
+                continue
+            side = t["direction"]
+            if side not in ("BUY", "SELL") or (sl-entry)*(1 if side=="BUY" else -1) >= 0:
+                continue
+            risk = round(abs(entry-sl), 3)
+            if (mode == RANGE and risk != 6.0) or (mode == Z1 and not 2 <= risk <= 8):
+                continue
+            group = (t["day"], t["symbol"], int(stamp//60))
+            eligible.append((group, risk, stamp, str(t["key"]), entry, sl, side, t))
+        except (ValueError, KeyError, TypeError, AttributeError, OverflowError):
+            continue
+    groups = {}
+    for group, risk, stamp, key, entry, sl, side, t in sorted(eligible, key=lambda x:(x[1],x[2],x[3])):
+        groups.setdefault(group, (stamp, entry, sl, side, key, t))
+    return groups
+
+def zr_candidate(rows, base_rows, now, day):
+    for group, row in sorted(zr_representatives(rows, base_rows).items(), key=lambda x:x[1][0]):
+        stamp, entry, sl, side, key, t = row
+        if group[0] != day or int(now//60) != group[2] or not 0 <= now-stamp <= TTL:
+            continue
+        if t.get("tracks", {}).get("TP3", {}).get("status") != "OPEN":
+            continue
+        return dict(id=_zr_id(group), entry=entry, sl=sl, side=side,
+                    tp=entry+(3 if side=="BUY" else -3), be=0, mode=t["mode"])
+    return None
+
 def register(app, ns):
     def auth():
         ok, reason = ns["_mt4_authorized"](request)
@@ -101,17 +164,30 @@ def register(app, ns):
         st = store.status()
         if not st.get("entry_ready", False):
             return wire("LOCK;reason=STORAGE_NOT_HEALTHY")
-        # Do not route legacy commands; this endpoint is dedicated to W.
-        # No database connection for routine WAIT polls.
+        # Old EA can manage existing W orders, but cannot open new ones.
+        if p.get("ea_version") != ZR_VERSION:
+            return wire("WAIT;reason=UPDATE_EA_ZR_1_11")
+        # Broker terminal reports ALL active/pending orders. Local EA checks again
+        # immediately before execution, and persists the receipt-minute ID.
+        if p.get("open_orders") != "0" or p.get("blocked_minute") != "0":
+            return wire("WAIT;reason=POSITION_OR_ORDERS_PRESENT")
         rows = list(lab.state.get("trades", {}).values())
-        signals = candidates(rows, time.time())
-        if not signals:
-            return wire("WAIT;reason=NO_FRESH_W")
+        base_rows = list(ns.get("V48_SHADOW_STATE", {}).get("signals", []))
+        signal = zr_candidate(rows, base_rows, time.time(), ns["shadow_trading_day_key"]())
+        if not signal:
+            return wire("WAIT;reason=NO_FRESH_ZR")
         try:
             _ensure_audit(store)
         except Exception:
             return wire("LOCK;reason=W_AUDIT_UNAVAILABLE")
-        return wire("\n".join("SIGNAL;id={id};side={side};entry={entry:.3f};sl={sl:.3f};tp={tp:.3f};be={be}".format(**s) for s in signals))
+        return wire("SIGNAL;id={id};side={side};entry={entry:.3f};sl={sl:.3f};tp={tp:.3f};be={be};mode={mode}".format(**signal))
+
+    @app.route("/w-demo/strategy_status", methods=["GET"])
+    def zr_strategy_status():
+        return app.json.response({"strategy":"Z1_OR_RANGE_M1_SCOUT","target_points":3,
+              "break_even":False,"max_open_orders":1,"demo_only":True,
+              "ea_version_required":ZR_VERSION,"legacy_w_entries":False,
+              "lot":0.01,"sessions":["EUROPE","NEWYORK"]})
 
     @app.route("/w-demo/state", methods=["POST"])
     def w_demo_state():
@@ -128,6 +204,13 @@ def register(app, ns):
             stamp, entry, sl, side, key, t = row
             tr = t.get("tracks", {}).get("TP9_BE3", {})
             return wire("STATE;entry={:.3f};be={};status={}".format(entry,int(bool(tr.get("be_active"))),tr.get("status","UNKNOWN")))
+        base_rows = list(ns.get("V48_SHADOW_STATE", {}).get("signals", []))
+        for group, row in zr_representatives(list(lab.state.get("trades", {}).values()), base_rows).items():
+            if _zr_id(group) != sid:
+                continue
+            stamp, entry, sl, side, key, t = row
+            tr = t.get("tracks", {}).get("TP3", {})
+            return wire("STATE;entry={:.3f};be=0;status={}".format(entry,tr.get("status","UNKNOWN")))
         return wire("WAIT;reason=SIGNAL_NOT_FOUND")
 
     @app.route("/w-demo/event", methods=["POST"])
@@ -154,6 +237,8 @@ def register(app, ns):
             return wire("DENY;reason=BAD_TRADE",400)
         fields.update(event=event,ticket=ticket,account=ACCOUNT,side=p["side"],
                       symbol=str(p.get("symbol",""))[:32],signal_id=str(p.get("signal_id",""))[:20])
+        # Distinguish the new regime without changing the existing audit schema.
+        fields["strategy"] = "ZR_TP30" if p.get("strategy") == "ZR_TP30" else "W_PRE_NY"
         try:
             store=ns["SHADOW_RESEARCH_STORE"]
             _ensure_audit(store)
