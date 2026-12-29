@@ -1999,6 +1999,111 @@ class ShadowLabV487:
         if changed:
             self._mark()
 
+    def _zra_observe(self, signals, day, stamp, session):
+        """Forward-only parallel portfolios; no broker calls or source mutations."""
+        root = self.state.get("zra_v1")
+        if root is None:
+            self.state["zra_v1"] = {"started": stamp, "started_day": day,
+                                    "days": {}, "ZR": {}, "ZRA": {}}
+            self._mark()
+            return
+        trades = self.state["trades"]
+        changed = False
+        # Session is recorded at signal creation, never inferred from outcome.
+        base = {self._source_key(s): s.get("session") for s in signals[-150:]
+                if isinstance(s, dict) and s.get("mode") in
+                ("A_FORECAST_ANTICIPATORY", "RANGE_M1_SCOUT")}
+        candidates = []
+        if session in ("EUROPE", "NEWYORK"):
+            if day not in root["days"]:
+                root["days"][day] = True
+                changed = True
+            for key, t in trades.items():
+                mode = t.get("mode")
+                if mode not in (Z1_MODE, "RANGE_M1_SCOUT", "A_FORECAST_ANTICIPATORY"):
+                    continue
+                ts = _float(t.get("time"))
+                p, sl = _float(t.get("entry")), _float(t.get("sl"))
+                side = t.get("direction")
+                if (ts is None or ts <= root["started"] or ts > stamp
+                        or stamp-ts > 75 or int(ts//60) != int(stamp//60)
+                        or t.get("day") != day or t.get("symbol") != "XAUUSD"
+                        or p is None or sl is None or min(p,sl) <= 0
+                        or side not in ("BUY","SELL") or (sl-p)*_sign(side) >= 0
+                        or t.get("tracks",{}).get("TP3",{}).get("status") != "OPEN"):
+                    continue
+                at_session = t.get("research_z",{}).get("session") if mode == Z1_MODE else base.get(key)
+                if at_session != session or (mode == "A_FORECAST_ANTICIPATORY" and session != "EUROPE"):
+                    continue
+                risk = round(abs(p-sl),3)
+                if (mode == Z1_MODE and not 2 <= risk <= 8) or (mode == "RANGE_M1_SCOUT" and risk != 6):
+                    continue
+                candidates.append((risk,ts,key,t,at_session))
+        candidates.sort(key=lambda c:(c[0],c[1],c[2]))
+        for name in ("ZR","ZRA"):
+            book = root[name]
+            active = next((r for r in book.values() if r["status"]=="OPEN"),None)
+            if active:
+                source = trades.get(active["key"])
+                if source is None:
+                    # Missing evidence is not a win/loss or permission to re-enter.
+                    continue
+                track = source.get("tracks",{}).get("TP3",{})
+                if track.get("status") in FINAL:
+                    active.update(status=track["status"],exit_points=track.get("exit_points"),
+                                  exit_observed=stamp,source=track.get("source"))
+                    changed = True
+                    active = None
+            if active:
+                continue
+            minute = int(stamp//60)
+            if any(r["minute"]==minute for r in book.values()):
+                continue
+            for risk,ts,key,t,at_session in candidates:
+                if key in book or (name=="ZR" and t["mode"]=="A_FORECAST_ANTICIPATORY"):
+                    continue
+                book[key] = {"key":key,"day":day,"minute":minute,"time":ts,
+                             "selected_at":stamp,"mode":t["mode"],"session":at_session,
+                             "direction":t["direction"],"entry":t["entry"],"sl":t["sl"],
+                             "risk_points":risk,"status":"OPEN","exit_points":None}
+                changed = True
+                break
+        if changed:
+            self._mark()
+
+    def _zra_report(self, day, include_trades):
+        root = self.state.get("zra_v1")
+        result = {"version":"ZRA_1","execution":"SHADOW_ONLY_NO_BROKER_ORDERS",
+                  "forward_only":True,"target_points":3,"max_open_per_portfolio":1,
+                  "cost_scenarios_points":[0.4,0.8],"started":root.get("started") if root else None,
+                  "started_day":root.get("started_day") if root else None,
+                  "observed_days":len(root.get("days",{})) if root else 0,
+                  "note":"One entry per receipt minute, lowest risk among available candidates at observation; existing TP3 nominal outcomes, no actual broker costs. Ambiguous and expired excluded from nominal PnL and disclosed."}
+        for name in ("ZR","ZRA"):
+            rows = sorted((root or {}).get(name,{}).values(),key=lambda t:t["selected_at"])
+            def summarize(items):
+                counts = Counter(t["status"] for t in items)
+                closed = [t for t in items if t["status"] in ("TP","SL") and t["exit_points"] is not None]
+                pts = [t["exit_points"] for t in closed]
+                out = {"signals":len(items),"outcomes":dict(counts),"resolved":len(pts),
+                       "gross_points":round(sum(pts),3)}
+                for cost,label in ((.4,"cost_0_4"),(.8,"cost_0_8")):
+                    eq=peak=dd=profit=loss=0
+                    for p in pts:
+                        net=p-cost
+                        eq+=net
+                        peak=max(peak,eq)
+                        dd=max(dd,peak-eq)
+                        profit+=max(0,net)
+                        loss+=max(0,-net)
+                    out[label]={"net_points":round(eq,3),"drawdown_points":round(dd,3),
+                                "profit_factor":round(profit/loss,3) if loss else None}
+                return out
+            result[name]={"cumulative":summarize(rows),"day":summarize([t for t in rows if t["day"]==day])}
+            if include_trades:
+                result[name]["trades"]=[dict(t) for t in rows if t["day"]==day]
+        return result
+
     def observe(self, *, data, signals, day, stamp=None, session="",
                 forecast=None, bias="", m1=None, history=None,
                 diagnostics=True):
@@ -2031,6 +2136,11 @@ class ShadowLabV487:
             self._diagnose(day=day, session=session, forecast=forecast,
                            bias=bias, m1=m1, history=history,
                            close=_float(data.get("close")), stamp=stamp)
+
+        try:
+            self._zra_observe(signals, day, stamp, session)
+        except Exception as exc:
+            print("[ZRA_1] shadow observe skipped: " + type(exc).__name__, flush=True)
 
     def report(self, day, include_trades=True):
         all_trades = [r for r in self.state["trades"].values() if r.get("day") == day]
@@ -2084,6 +2194,7 @@ class ShadowLabV487:
             "experiments_wx": self._wx_report(day, all_trades, include_trades),
             "experiments_z": self._z_report(day, all_trades, include_trades),
             "experiments_aa": self._aa_report(day, all_trades, include_trades),
+            "experiments_zra": self._zra_report(day, include_trades),
             "risk_slices": slices,
             "warning": (
                 "High/low has no first-touch ordering; simultaneous stop/target "
