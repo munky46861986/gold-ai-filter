@@ -1574,6 +1574,153 @@ class ShadowLabV487:
             self._discover([sig],day,stamp,history,forecast)
             record(mode,"GENERATED" if self._source_key(sig) in self.state["trades"] else "NOT_IMPORTED")
 
+        try:
+            self._z1x_consider(day,stamp,session,symbol,close,m1,history,
+                               valid,candidates,series,row.get("QRS_latest",{}))
+        except Exception as exc:
+            print("[Z1_VARIANTS] observe error: "+type(exc).__name__,flush=True)
+
+    def _z1x_advance(self,data,day,stamp):
+        close=_float(data.get("close"))
+        if close is None or close<=0:
+            return
+        changed="z1_variants_v1" not in self.state
+        root=self.state.setdefault("z1_variants_v1",{
+            "started":stamp,"started_day":day,"books":{n:[] for n in
+                ("ORIGINAL","SOFT","TREND","HYBRID")}, "days":{}})
+        if stamp<root["started"]:
+            return
+        changed=changed or day not in root["days"]
+        root["days"].setdefault(day,{})
+        symbol=str(data.get("symbol") or "XAUUSD").upper()
+        raw_hi,raw_lo=_float(data.get("high")),_float(data.get("low"))
+        has_range=(raw_hi is not None and raw_lo is not None and
+                   0<raw_lo<=close<=raw_hi)
+        for book in root["books"].values():
+            for t in book:
+                if t["status"]!="OPEN" or t["symbol"]!=symbol or stamp<=t["last_seen"]:
+                    continue
+                changed=True
+                t["last_seen"]=stamp
+                t["observations"]+=1
+                # A forming entry candle contains pre-entry extremes.
+                use_range=has_range and int(stamp//60)>int(t["time"]//60)
+                hi,lo=(raw_hi,raw_lo) if use_range else (close,close)
+                sign=_sign(t["direction"])
+                stop=lo<=t["sl"] if sign==1 else hi>=t["sl"]
+                target=hi>=t["tp"] if sign==1 else lo<=t["tp"]
+                status=("EXPIRED" if t["observations"]>180 else
+                        "AMBIGUOUS" if stop and target else "SL" if stop else
+                        "TP" if target else "OPEN")
+                if status!="OPEN":
+                    t.update(status=status,closed_at=stamp,exit_source=
+                             "BAR_HIGH_LOW_UNORDERED" if use_range else "CLOSE_ONLY",
+                             exit_points=3.0 if status=="TP" else
+                             -t["risk"] if status=="SL" else None)
+        if changed:
+            self._mark()
+
+    def _z1x_consider(self,day,stamp,session,symbol,close,m1,history,valid,candidates,series,qrs):
+        root=self.state.get("z1_variants_v1")
+        if not root or stamp<=root["started"] or session not in ("EUROPE","NEWYORK"):
+            return
+        rows=root["days"].setdefault(day,{})
+        names=("ORIGINAL","SOFT","TREND","HYBRID")
+        def record(name,reason):
+            d=rows.setdefault(name,{})
+            d[reason]=d.get(reason,0)+1
+        def common(reason):
+            for name in names:
+                record(name,reason)
+        if not valid or close is None:
+            common("HISTORY_OR_GAP")
+            return
+        options=[c for c in candidates if c["mode"]==Z1_MODE]
+        if not options:
+            common("NO_ZONE_REACTION")
+            return
+        c=options[0]
+        direction=c["direction"]
+        sign=_sign(direction)
+        if self._anti_chase(history,direction)["status"]!="PASS":
+            common("ANTI_CHASE_OR_UNKNOWN")
+            return
+        _,highs,lows=series
+        z=c["zone"]
+        sl=round(min(z["low"],min(lows[-4:]))-.5 if sign==1 else
+                 max(z["high"],max(highs[-4:]))+.5,3)
+        risk=round(sign*(close-sl),3)
+        if not 2<=risk<=8:
+            common("RISK_OUTSIDE_2_TO_8")
+            return
+        matching=str(m1.get("direction") or "").upper()==direction
+        strict=matching and m1.get("confirmed") is True
+        score=_float(m1.get("score"))
+        soft=strict or (matching and score is not None and score>=4)
+        frames=qrs.get("frames",{}) if qrs.get("time")==stamp else {}
+        trend=all(frames.get(f,{}).get("direction")==direction for f in ("M5","M15"))
+        for name,allowed in zip(names,(strict,soft,trend,strict or trend)):
+            if not allowed:
+                record(name,"CONFIRMATION_BLOCKED")
+                continue
+            book=root["books"][name]
+            existing=[t for t in book if t["day"]==day and t["symbol"]==symbol]
+            if any(t["status"]=="OPEN" for t in book):
+                record(name,"VIRTUAL_POSITION_OPEN")
+                continue
+            if len(existing)>=6 or sum(t["session"]==session for t in existing)>=2:
+                record(name,"RESEARCH_CAP")
+                continue
+            if existing and stamp-max(t["time"] for t in existing)<1200:
+                record(name,"COOLDOWN")
+                continue
+            if book and (book[-1].get("closed_at",0)>=stamp or
+                         int(book[-1]["time"]//60)==int(stamp//60)):
+                record(name,"SAME_OBSERVATION")
+                continue
+            book.append({"day":day,"symbol":symbol,"session":session,"time":stamp,
+                         "last_seen":stamp,"direction":direction,"entry":close,"sl":sl,
+                         "tp":round(close+sign*3,3),"risk":risk,"status":"OPEN",
+                         "observations":0,"exit_points":None,"m1_score":score,
+                         "strict":strict,"soft":soft,"trend":trend,
+                         "execution":"SHADOW_ONLY_NO_BROKER_ORDERS"})
+            record(name,"GENERATED")
+
+    def _z1x_report(self,day,include_trades):
+        root=self.state.get("z1_variants_v1") or {}
+        result={"version":"Z1_VARIANTS_1","execution":"SHADOW_ONLY_NO_BROKER_ORDERS",
+                "forward_only":True,"started":root.get("started"),
+                "started_day":root.get("started_day"),"observed_days":len(root.get("days",{})),
+                "sessions":["EUROPE","NEWYORK"],"target_points":3,
+                "cost_scenarios_points":[.4,.8],"soft_min_score":4,
+                "note":"Separate forward books; ORIGINAL is a matched control, not historical Z1. Trend uses completed M5/M15 close-proxy structures. Hybrid is strict OR trend. Same entry candle uses close only; later high/low unordered. Costs illustrative, unresolved outcomes excluded.",
+                "reasons":root.get("days",{}).get(day,{})}
+        def stats(items):
+            counts=Counter(t["status"] for t in items)
+            pts=[t["exit_points"] for t in sorted(items,key=lambda t:t.get("closed_at",0))
+                 if t["status"] in ("TP","SL")]
+            out={"signals":len(items),"outcomes":dict(counts),"resolved":len(pts),
+                 "gross_points":round(sum(pts),3)}
+            for cost,label in ((.4,"cost_0_4"),(.8,"cost_0_8")):
+                eq=peak=dd=profit=loss=0
+                for p in pts:
+                    net=p-cost
+                    eq+=net
+                    peak=max(peak,eq)
+                    dd=max(dd,peak-eq)
+                    profit+=max(0,net)
+                    loss+=max(0,-net)
+                out[label]={"net_points":round(eq,3),"drawdown_points":round(dd,3),
+                            "profit_factor":round(profit/loss,3) if loss else None}
+            return out
+        for name in ("ORIGINAL","SOFT","TREND","HYBRID"):
+            book=root.get("books",{}).get(name,[])
+            today=[t for t in book if t["day"]==day]
+            result[name]={"day":stats(today),"cumulative":stats(book)}
+            if include_trades:
+                result[name]["trades"]=today
+        return result
+
     def _z_report(self,day,all_trades,include_trades):
         def stats(rows):
             return {k:self._experiment_stats(rows,k) for k in SCENARIOS}
@@ -2115,6 +2262,10 @@ class ShadowLabV487:
         history = history if isinstance(history, list) else []
         session, bias = str(session or "").upper(), str(bias or "").upper()
         # Process existing virtual entries BEFORE discovering new ones on this bar.
+        try:
+            self._z1x_advance(data,day,stamp)
+        except Exception as exc:
+            print("[Z1_VARIANTS] advance error: "+type(exc).__name__,flush=True)
         self._advance(data, stamp)
         discipline = self._p_context(day,data,stamp,session,forecast,bias,m1) if diagnostics else None
         self._discover(signals, day, stamp, history, forecast, discipline=discipline)
@@ -2195,6 +2346,7 @@ class ShadowLabV487:
             "experiments_z": self._z_report(day, all_trades, include_trades),
             "experiments_aa": self._aa_report(day, all_trades, include_trades),
             "experiments_zra": self._zra_report(day, include_trades),
+            "experiments_z1_variants": self._z1x_report(day, include_trades),
             "risk_slices": slices,
             "warning": (
                 "High/low has no first-touch ordering; simultaneous stop/target "
